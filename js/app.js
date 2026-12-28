@@ -3,7 +3,7 @@
 'use strict';
 
 /* ---------- state ---------- */
-const APP_VERSION = 'v9';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
+const APP_VERSION = 'v10';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -359,8 +359,45 @@ function stockPantry(plan) {
 }
 function savePlan(plan) {
   const ix = S.plans.findIndex(p => p.id === plan.id);
-  if (ix >= 0) S.plans[ix] = plan; else { S.plans.push(plan); stockPantry(plan); }
+  if (ix >= 0) { S.plans[ix] = plan; S.currentPlanId = plan.id; save(); return; }
+  /* One record per week: generating a week that already has a record
+     REPLACES that record instead of stacking a new one on top. Stacked
+     same-week records were the accumulation bug (Dec 28): Insights summed
+     every record's basket, so each Regenerate made "total spent" grow for
+     the same week — and bulk plans re-stocked the pantry every time too. */
+  const sameWeek = S.plans.findIndex(p => p.weekStart === plan.weekStart);
+  if (sameWeek >= 0) {
+    unstockPantry(S.plans[sameWeek]);
+    S.plans[sameWeek] = plan;
+    S.currentPlanId = plan.id;
+    stockPantry(plan);
+    save(); return;
+  }
+  S.plans.push(plan); stockPantry(plan);
   S.currentPlanId = plan.id; save();
+}
+/* Mirror of stockPantry: reverse a superseded plan's pantry effect before
+   its replacement stocks its own. Valued at the old plan's own pack prices —
+   the pantry is an estimate aid, so a close reversal beats a growing one. */
+function unstockPantry(plan) {
+  if (!plan || !storeById(plan.store).bulk) return;
+  plan.items.forEach(it => {
+    const unitValue = it.packQty ? it.packPrice / it.packQty : 0;
+    if (it.fromPantry) {   // the old plan ate pantry stock — put it back
+      const cur = S.pantry[it.name];
+      if (cur && cur.unit === it.unit) { cur.qty = +(cur.qty + it.qty).toFixed(2); cur.value = +(cur.qty * unitValue).toFixed(2); }
+      else if (!cur) S.pantry[it.name] = { qty: it.qty, unit: it.unit, value: +(it.qty * unitValue).toFixed(2) };
+      return;
+    }
+    const left = it.packs * it.packQty - it.qty;   // what the old plan added
+    if (left > 0.001) {
+      const cur = S.pantry[it.name];
+      if (cur && cur.unit === it.unit) {
+        cur.qty = +(cur.qty - left).toFixed(2);
+        if (cur.qty <= 0) delete S.pantry[it.name]; else cur.value = +(cur.qty * unitValue).toFixed(2);
+      }
+    }
+  });
 }
 const currentPlan = () => S.plans.find(p => p.id === S.currentPlanId) || null;
 function mondayOf(date) {
@@ -853,9 +890,16 @@ function viewSetup() {
     · ${S.customIngredients.length} ingredient(s) you added<br>
     · ${S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length} of your own priorities / kitchen items / diets<br>
     · ${S.customStores.length} store(s) you added<br>
-    · pantry stock (${Object.keys(S.pantry).length} item(s)) and your insights settings</p>
+    · pantry stock (${Object.keys(S.pantry).length} item(s)) and your insights settings<br>
+    · your Insights totals — they're built from your plans, so they return to $0 with them</p>
     <button class="btn dangerbtn" id="suReset">Reset app data</button></div>
-    <p class="muted" style="text-align:center">RetroWhipp ${APP_VERSION}</p>`;
+    <p class="muted" style="text-align:center">RetroWhipp ${APP_VERSION}</p>
+    <div class="modalwrap" id="resetModal" style="display:none"><div class="modal card">
+    <div class="secttl">⚠ Really reset RetroWhipp?</div>
+    <p class="muted" id="resetList"></p>
+    <button class="btn dangerbtn" id="suResetGo">Reset everything</button>
+    <button class="btn ghost" id="suResetCancel">Keep my data</button>
+    </div></div>`;
   const bb = document.getElementById('backBtn'); if (bb) bb.onclick = () => { SU = null; goBack(); };
   wireStoreList(SU, 'su', viewSetup, 'su');
   document.getElementById('suBudget').oninput = e => { SU.budget = +e.target.value; document.getElementById('suBudgetVal').textContent = '$' + SU.budget; };
@@ -880,12 +924,31 @@ function viewSetup() {
     }
     SU = null; save(); toast(msg); goHome({ name: 'plan' });
   };
+  /* Reset uses an in-app modal, NOT the native confirm(): some in-app
+     browsers / webview wrappers silently suppress JS dialogs (confirm()
+     returns falsy without ever showing), which made Reset a silent no-op
+     there \u2014 tap it, nothing happens, totals keep their old value. The
+     modal is plain DOM, so it works everywhere the app itself works. */
   document.getElementById('suReset').onclick = () => {
-    const list = 'Really reset RetroWhipp?\n\nThis deletes: your setup, ' + S.plans.length + ' saved week plan(s), ' + S.favorites.length + ' favorite(s), ' + S.customRecipes.length + ' of your recipes, ' + S.customIngredients.length + ' of your ingredients, ' + (S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length) + ' of your own priorities/kitchen items/diets, ' + S.customStores.length + ' of your stores, pantry stock and insights settings.\n\nThere is no undo.';
-    if (!confirm(list)) return;
-    localStorage.removeItem(LS_KEY); S = freshState(); OB = null; stashPrefs = null; SU = null;
+    document.getElementById('resetList').innerHTML =
+      'This deletes: your setup \u00b7 ' + S.plans.length + ' saved week plan(s) and their grocery lists \u00b7 ' +
+      S.favorites.length + ' favorite(s) \u00b7 ' + S.customRecipes.length + ' of your recipes \u00b7 ' +
+      S.customIngredients.length + ' of your ingredients \u00b7 ' +
+      (S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length) +
+      ' of your own priorities/kitchen items/diets \u00b7 ' + S.customStores.length + ' of your stores \u00b7 pantry stock \u00b7 your insights settings.' +
+      '<br><br>Your Insights totals go back to $0 \u2014 they are built from your plans, and your plans are deleted.<br><br>There is no undo.';
+    document.getElementById('resetModal').style.display = 'flex';
+  };
+  document.getElementById('suResetCancel').onclick = () => { document.getElementById('resetModal').style.display = 'none'; };
+  document.getElementById('suResetGo').onclick = () => {
+    /* Sweep EVERY localStorage key this app has ever written (exactly one
+       exists today \u2014 retrowhipp.v1 \u2014 and the prefix sweep keeps it
+       that way), then start from a literally fresh state and persist it. */
+    Object.keys(localStorage).filter(k => k.indexOf('retrowhipp') === 0).forEach(k => localStorage.removeItem(k));
+    S = freshState(); OB = null; stashPrefs = null; SU = null; AS = null;
     QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false };
-    save(); toast('App data reset'); goHome({ name: 'start' });
+    histStack = [];
+    save(); toast('App data reset \u2014 everything is at zero'); goHome({ name: 'start' });
   };
 }
 
@@ -1071,12 +1134,31 @@ function windowStart(cfg) {
   if (cfg.window === 'quarter') return new Date(now.getFullYear(), now.getMonth() - 2, 1).toISOString().slice(0, 10);
   return '0000-01-01';
 }
+/* The plan records Insights may count: ONE per week — the latest. Older
+   saves can hold several records for the same week (every Regenerate used
+   to stack another); counting them all is what made "total spent" grow
+   without anything being bought. Derived fresh on every read, so existing
+   saves heal themselves — no migration, no data rewritten. */
+function historyPlans() {
+  const byWeek = new Map();
+  S.plans.forEach(p => byWeek.set(p.weekStart, p));   // later records win
+  return Array.from(byWeek.values()).sort((a, b) => a.weekStart < b.weekStart ? -1 : 1);
+}
+/* What a week actually cost, under the user's own "bought" definition:
+   'all' = the week's whole basket (the plan IS the shop); 'checked' = only
+   the items ticked off on the list. Derived from state on every read —
+   never accumulated from tap events — so tick → untick → re-tick can
+   never double-count, and a plan nobody shopped adds $0 in 'checked' mode. */
+function planSpend(p) {
+  if (S.insightsCfg.boughtMode === 'all') return p.basketTotal;
+  return +p.items.reduce((t, i) => t + (i.checked ? i.price : 0), 0).toFixed(2);
+}
 function insightsData() {
   const cfg = S.insightsCfg; const from = windowStart(cfg);
-  const plans = S.plans.filter(p => p.weekStart >= from && cfg.stores.includes(p.store));
+  const plans = historyPlans().filter(p => p.weekStart >= from && cfg.stores.includes(p.store));
   const boughtItems = [];
   plans.forEach(p => p.items.forEach(it => { if (cfg.boughtMode === 'all' || it.checked) boughtItems.push({ it, plan: p }); }));
-  const spend = plans.reduce((t, p) => t + (storeById(p.store).bulk ? p.basketTotal : p.basketTotal), 0);
+  const spend = +plans.reduce((t, p) => t + planSpend(p), 0).toFixed(2);
   const weeks = plans.length;
   const meals = plans.reduce((t, p) => t + p.days.length, 0);
   const cpp = meals ? plans.reduce((t, p) => t + p.consumedTotal, 0) / plans.reduce((t, p) => t + p.days.reduce((x, d) => x + d.servings, 0), 0) : 0;
@@ -1092,13 +1174,13 @@ function insightsData() {
   const catTotal = Object.values(catMap).reduce((a, b) => a + b, 0) || 1;
   const category = Object.entries(catMap).map(([a, v]) => ({ a: AISLES[a] || a, pct: Math.round(v / catTotal * 100) })).sort((a, b) => b.pct - a.pct);
   const byStore = {};
-  plans.forEach(p => { byStore[p.store] = (byStore[p.store] || 0) + p.basketTotal; });
+  plans.forEach(p => { byStore[p.store] = +(((byStore[p.store] || 0) + planSpend(p))).toFixed(2); });
   const pantryValue = Object.values(S.pantry).reduce((t, p) => t + (p.value || 0), 0);
   // trend: this window vs the equally-long previous window
   const fromD = new Date(from + 'T00:00:00'); const span = Date.now() - fromD.getTime();
   const prevFrom = new Date(fromD.getTime() - span).toISOString().slice(0, 10);
-  const prev = S.plans.filter(p => p.weekStart >= prevFrom && p.weekStart < from && cfg.stores.includes(p.store));
-  const prevSpend = prev.reduce((t, p) => t + p.basketTotal, 0);
+  const prev = historyPlans().filter(p => p.weekStart >= prevFrom && p.weekStart < from && cfg.stores.includes(p.store));
+  const prevSpend = +prev.reduce((t, p) => t + planSpend(p), 0).toFixed(2);
   return { plans, spend, weeks, meals, cpp, onBudget, bought, cooked, category, byStore, pantryValue, prevSpend };
 }
 function viewInsights() {
@@ -1145,7 +1227,7 @@ function wireCfg() {
 }
 function exportCSV() {
   const rows = [['week_start','store','item','aisle','qty_needed','unit','packs_bought','pack_price','line_total','ticked_off']];
-  S.plans.forEach(p => p.items.forEach(it => rows.push([p.weekStart, storeById(p.store).name, it.name, AISLES[it.aisle] || it.aisle, it.qty, it.unit, it.packs, it.packPrice.toFixed(2), it.price.toFixed(2), it.checked ? 'yes' : 'no'])));
+  historyPlans().forEach(p => p.items.forEach(it => rows.push([p.weekStart, storeById(p.store).name, it.name, AISLES[it.aisle] || it.aisle, it.qty, it.unit, it.packs, it.packPrice.toFixed(2), it.price.toFixed(2), it.checked ? 'yes' : 'no'])));
   const csv = rows.map(r => r.map(x => '"' + String(x).replace(/"/g, '""') + '"').join(',')).join('\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
