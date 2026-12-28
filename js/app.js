@@ -3,7 +3,7 @@
 'use strict';
 
 /* ---------- state ---------- */
-const APP_VERSION = 'v5';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
+const APP_VERSION = 'v6';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -18,6 +18,7 @@ function freshState() {
     favorites: [],             // recipe ids
     customRecipes: [],         // user-created recipes (same shape as RECIPES)
     customIngredients: [],     // user-added ingredients {id,n,q,u,a,pq,pp,pl,cat}
+    customOptions: { priorities: [], equipment: [], diets: [] },   // user's own chips: priorities/equipment are names, diets are {id,name,avoids[]}
     pantry: {},                // Costco carryover: ingredient name -> {qty, unit, value}
     insightsCfg: { window: 'month', stores: ['walmart','albertsons','wholefoods','costco','target'],
                    cards: { spend:true, trend:true, budget:true, bought:true, cooked:true, category:true, bystore:true, pantry:true },
@@ -26,6 +27,10 @@ function freshState() {
 }
 if (!S) { S = freshState(); save(); }
 if (!Array.isArray(S.customIngredients)) S.customIngredients = [];   // migration for pre-existing saves
+if (!S.customOptions || typeof S.customOptions !== 'object') S.customOptions = { priorities: [], equipment: [], diets: [] };   // configurable fields (v6)
+if (!Array.isArray(S.customOptions.priorities)) S.customOptions.priorities = [];
+if (!Array.isArray(S.customOptions.equipment)) S.customOptions.equipment = [];
+if (!Array.isArray(S.customOptions.diets)) S.customOptions.diets = [];
 if (!Array.isArray(S.customRecipes)) S.customRecipes = [];
 if (S.prefs && !Array.isArray(S.prefs.meals)) S.prefs.meals = ['dinner'];   // meal levels (2026-12-27): old prefs planned dinner only
 S.plans.forEach(p => (p.days || []).forEach(d => { if (!d.meal) d.meal = 'dinner'; }));   // old plan entries were all dinners
@@ -82,9 +87,53 @@ function ingredientBlocked(ingName, blocked) {
     return ingName.toLowerCase().includes(b);
   });
 }
+const BUILTIN_CHIP_IDS = new Set(CHIP_DEFS.map(([id]) => id));
+const BUILTIN_EQUIP_IDS = new Set(EQUIP_DEFS.map(([id]) => id));
+const BUILTIN_DIET_IDS = new Set(DIET_DEFS.map(([id]) => id));
+/* Case-insensitive whole-word/phrase match: "wok" matches "in a wok," but
+   not "woke"; "pressure cooker" matches as a phrase. */
+function mentionsWord(text, phrase) {
+  const p = String(phrase || '').trim().toLowerCase();
+  if (!p) return false;
+  const escp = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  return new RegExp('(^|[^a-z0-9])' + escp + '([^a-z0-9]|$)').test(String(text || '').toLowerCase());
+}
+function customDietById(id) { return S.customOptions.diets.find(d => d.id === id) || null; }
+function dietLabel(id) {
+  const b = DIET_DEFS.find(([k]) => k === id); if (b) return b[1];
+  const cd = customDietById(id); return cd ? cd.name : id;
+}
 function passesDiet(r, diet) {
   if (!diet || diet === 'everything') return true;
-  return (r.diet || []).includes(diet);
+  if (BUILTIN_DIET_IDS.has(diet)) return (r.diet || []).includes(diet);
+  /* Custom diet: hard-filter on its own avoids list, with the exact same
+     matcher as never-include. No avoids = a label, no filtering. */
+  const cd = customDietById(diet);
+  if (!cd || !cd.avoids || !cd.avoids.length) return true;
+  const blocked = blockedSet(cd.avoids);
+  return !r.ingredients.some(i => ingredientBlocked(i.n, blocked));
+}
+/* A recipe needs a custom equipment item when its equipment tags name it OR
+   its name/steps mention it. Like built-in kit, that recipe is only
+   eligible when the user actually has the item selected. */
+function recipeNeedsCustomEquip(r, name) {
+  if ((r.equip || []).includes(name)) return true;
+  return mentionsWord((r.name || '') + ' ' + ((r.steps || []).join(' ')), name);
+}
+function recipeEquipOK(r, equip) {
+  if ((r.equip || []).some(e => !equip.has(e))) return false;         // hard: kitchen (built-in + tagged custom)
+  for (const name of S.customOptions.equipment) {
+    if (!equip.has(name) && recipeNeedsCustomEquip(r, name)) return false;
+  }
+  return true;
+}
+/* Custom priorities boost recipes that actually mention the word — in the
+   name, tags, cuisine/source, protein or ingredients. No match = no boost;
+   nothing is invented. */
+function customPriorityMatch(r, word) {
+  const hay = [r.name || '', (r.tags || []).join(' '), r.protein || '', r.sourceName || '',
+               (r.ingredients || []).map(i => i.n).join(' ')].join(' ').toLowerCase();
+  return hay.includes(String(word).toLowerCase());
 }
 function eligibleRecipes(prefs, excludeIds, mealType) {
   const blocked = blockedSet(prefs.excludes);
@@ -93,7 +142,7 @@ function eligibleRecipes(prefs, excludeIds, mealType) {
     if (mealType && mealOf(r) !== mealType) return false;
     if (excludeIds && excludeIds.includes(r.id)) return false;
     if (!passesDiet(r, prefs.diet)) return false;
-    if ((r.equip || []).some(e => !equip.has(e))) return false;         // hard: kitchen
+    if (!recipeEquipOK(r, equip)) return false;                        // hard: kitchen
     if (r.ingredients.some(i => ingredientBlocked(i.n, blocked))) return false; // hard: dislikes/allergies
     return true;
   });
@@ -103,7 +152,10 @@ function eligibleRecipes(prefs, excludeIds, mealType) {
    library runs to thousands) before the full dynamic scoring. */
 function staticScore(r, prefs) {
   let s = 0;
-  (prefs.chips || []).forEach(c => { if (r.tags.includes(c)) s += 2; });
+  (prefs.chips || []).forEach(c => {
+    if (BUILTIN_CHIP_IDS.has(c)) { if (r.tags.includes(c)) s += 2; }
+    else if (customPriorityMatch(r, c)) s += 2;   // your own priority: boost what mentions it
+  });
   if ((prefs.chips || []).includes('quick') && r.time <= 20) s += 1;
   if ((prefs.chips || []).includes('highprotein') && r.pro >= 40) s += 1;
   if ((prefs.chips || []).includes('lowcal') && r.kcal <= 540) s += 1;
@@ -316,6 +368,94 @@ function render() {
   }
 }
 
+/* ---------- configurable chip groups (shared: onboarding + My setup) ----------
+   Every group is user-extensible. Your own priorities, kitchen kit and diets
+   live in S.customOptions and are saved the moment you add them — so a chip
+   added in onboarding shows up in My setup and vice versa. Custom chips carry
+   a × to delete them (built-ins can never be deleted); deleting also cleans
+   the item out of current selections. `sel` is the object being edited
+   ({chips[], equip[], diet, excludes[]} — OB in onboarding, SU in My setup)
+   and `p` is the data-attribute prefix ('ob' | 'su'). */
+function chipGroupsHTML(sel, p) {
+  const del = (attr, val, title) => `<button class="chip chipdel" data-${p}${attr}="${esc(val)}" title="${title}">×</button>`;
+  return `
+  <div class="card"><div class="secttl">Priorities</div>
+  ${CHIP_DEFS.map(([id, label]) => `<button class="chip ${sel.chips.includes(id) ? 'on' : ''}" data-${p}chip="${id}">${label}</button>`).join('')}
+  ${S.customOptions.priorities.map(name => `<span class="chipwrap"><button class="chip ${sel.chips.includes(name) ? 'on' : ''}" data-${p}chip="${esc(name)}">${esc(name)}</button>${del('delpri', name, 'Delete your priority')}</span>`).join('')}
+  <p class="muted" style="margin:6px 0 2px">Your own priorities boost recipes that mention them.</p>
+  <div class="minirow"><input type="text" id="${p}PriInput" placeholder="Add your own — e.g. Thai, Spicy, BBQ"><button class="chip" id="${p}PriAdd" type="button">＋ Add</button></div></div>
+  <div class="card"><div class="secttl">Your kitchen</div>
+  ${EQUIP_DEFS.map(([id, label]) => `<button class="chip ${sel.equip.includes(id) ? 'on' : ''}" data-${p}equip="${id}">${label}</button>`).join('')}
+  ${S.customOptions.equipment.map(name => `<span class="chipwrap"><button class="chip ${sel.equip.includes(name) ? 'on' : ''}" data-${p}equip="${esc(name)}">${esc(name)}</button>${del('delequip', name, 'Delete your kitchen item')}</span>`).join('')}
+  <p class="muted" style="margin:6px 0 2px">Add kit you own — recipes that need it only appear when it's selected, same as the built-ins.</p>
+  <div class="minirow"><input type="text" id="${p}EquipInput" placeholder="Add your own — e.g. Wok, Grill, Smoker"><button class="chip" id="${p}EquipAdd" type="button">＋ Add</button></div></div>
+  <div class="card"><div class="secttl">Diet</div>
+  ${DIET_DEFS.map(([id, label]) => `<button class="chip ${sel.diet === id ? 'on' : ''}" data-${p}diet="${id}">${label}</button>`).join('')}
+  ${S.customOptions.diets.map(d => `<span class="chipwrap"><button class="chip ${sel.diet === d.id ? 'on' : ''}" data-${p}diet="${d.id}">${esc(d.name)}</button>${sel.diet === d.id ? '' : del('deldiet', d.id, 'Delete your diet')}</span>`).join('')}
+  <p class="muted" style="margin:6px 0 2px">Your own diet: name it, then list the foods it avoids (comma separated) — recipes containing them are hard-filtered out, just like never-include. <b>No avoids listed = no filtering, just a label.</b></p>
+  <div class="minirow"><input type="text" id="${p}DietName" placeholder="Diet name — e.g. No pork nights"><input type="text" id="${p}DietAvoids" placeholder="Avoids — e.g. pork, bacon"></div>
+  <button class="btn small ghost" id="${p}DietAdd" type="button">＋ Add your diet</button></div>
+  <div class="card"><div class="secttl">Never include — allergies & dislikes (hard exclude)</div>
+  ${COMMON_EXCLUDES.map(x => `<button class="chip ${sel.excludes.includes(x) ? 'on' : ''}" data-${p}ex="${esc(x)}">${sel.excludes.includes(x) ? '✕ ' : ''}${esc(x)}</button>`).join('')}
+  ${sel.excludes.filter(x => !COMMON_EXCLUDES.includes(x)).map(x => `<button class="chip on" data-${p}ex="${esc(x)}">✕ ${esc(x)}</button>`).join('')}
+  <input type="text" id="${p}ExInput" placeholder="Add your own — e.g. olives, peanuts, cilantro">
+  <button class="btn small ghost" id="${p}ExAdd" type="button">+ Add to never-include</button></div>`;
+}
+function wireChipGroups(sel, p, rerender) {
+  const tog = (arr, v) => arr.includes(v) ? arr.filter(x => x !== v) : arr.concat(v);
+  const cleanPrefs = fn => { if (S.prefs && S.prefs !== sel) fn(S.prefs); };
+  $app.querySelectorAll('[data-' + p + 'chip]').forEach(b => b.onclick = () => { sel.chips = tog(sel.chips, b.dataset[p + 'chip']); rerender(); });
+  $app.querySelectorAll('[data-' + p + 'equip]').forEach(b => b.onclick = () => { sel.equip = tog(sel.equip, b.dataset[p + 'equip']); rerender(); });
+  $app.querySelectorAll('[data-' + p + 'diet]').forEach(b => b.onclick = () => { sel.diet = b.dataset[p + 'diet']; rerender(); });
+  $app.querySelectorAll('[data-' + p + 'ex]').forEach(b => b.onclick = () => { sel.excludes = tog(sel.excludes, b.dataset[p + 'ex']); rerender(); });
+  const nameTaken = (defs, customs, v) => defs.some(([id, label]) => id === v.toLowerCase() || label.toLowerCase() === v.toLowerCase())
+    || customs.some(c => String(typeof c === 'string' ? c : c.name).toLowerCase() === v.toLowerCase());
+  document.getElementById(p + 'PriAdd').onclick = () => {
+    const v = document.getElementById(p + 'PriInput').value.trim();
+    if (!v) return;
+    if (nameTaken(CHIP_DEFS, S.customOptions.priorities, v)) { toast('That priority already exists'); return; }
+    S.customOptions.priorities.push(v); if (!sel.chips.includes(v)) sel.chips.push(v); save(); rerender();
+  };
+  document.getElementById(p + 'EquipAdd').onclick = () => {
+    const v = document.getElementById(p + 'EquipInput').value.trim();
+    if (!v) return;
+    if (nameTaken(EQUIP_DEFS, S.customOptions.equipment, v)) { toast('That kitchen item already exists'); return; }
+    S.customOptions.equipment.push(v); if (!sel.equip.includes(v)) sel.equip.push(v); save(); rerender();
+  };
+  document.getElementById(p + 'DietAdd').onclick = () => {
+    const name = document.getElementById(p + 'DietName').value.trim();
+    if (!name) { toast('Give your diet a name'); return; }
+    if (nameTaken(DIET_DEFS, S.customOptions.diets, name)) { toast('That diet already exists'); return; }
+    const avoids = document.getElementById(p + 'DietAvoids').value.split(',').map(s => s.trim()).filter(Boolean);
+    const d = { id: 'cd' + Date.now().toString(36), name, avoids };
+    S.customOptions.diets.push(d); sel.diet = d.id; save(); rerender();
+  };
+  document.getElementById(p + 'ExAdd').onclick = () => {
+    const v = document.getElementById(p + 'ExInput').value.trim();
+    if (v && !sel.excludes.includes(v)) { sel.excludes.push(v); rerender(); }
+  };
+  $app.querySelectorAll('[data-' + p + 'delpri]').forEach(b => b.onclick = () => {
+    const v = b.dataset[p + 'delpri'];
+    S.customOptions.priorities = S.customOptions.priorities.filter(x => x !== v);
+    sel.chips = sel.chips.filter(x => x !== v); cleanPrefs(pr => { pr.chips = (pr.chips || []).filter(x => x !== v); });
+    save(); rerender();
+  });
+  $app.querySelectorAll('[data-' + p + 'delequip]').forEach(b => b.onclick = () => {
+    const v = b.dataset[p + 'delequip'];
+    S.customOptions.equipment = S.customOptions.equipment.filter(x => x !== v);
+    sel.equip = sel.equip.filter(x => x !== v); cleanPrefs(pr => { pr.equip = (pr.equip || []).filter(x => x !== v); });
+    S.customRecipes.forEach(r => { r.equip = (r.equip || []).filter(x => x !== v); });   // your recipes no longer require kit you removed
+    save(); rerender();
+  });
+  $app.querySelectorAll('[data-' + p + 'deldiet]').forEach(b => b.onclick = () => {
+    const id = b.dataset[p + 'deldiet'];
+    if (sel.diet === id) { toast('That diet is selected — pick another diet first'); return; }
+    S.customOptions.diets = S.customOptions.diets.filter(d => d.id !== id);
+    cleanPrefs(pr => { if (pr.diet === id) pr.diet = 'everything'; });
+    save(); rerender();
+  });
+}
+
 /* ---------- onboarding ---------- */
 let OB = null;
 let stashPrefs = null;   // prefs kept when "Start over" is tapped, so step 1 can go back to the plan
@@ -357,26 +497,11 @@ function viewOnboarding() {
     document.getElementById('obBack').onclick = () => { OB.step = 1; viewOnboarding(); };
   } else {
     $app.innerHTML = `<div class="logo">RetroWhipp</div><h1>Make it yours</h1>
-      <p class="step">Step 3 of 3 — dislikes and allergies are hard filters, not suggestions.</p>
-      <div class="card"><div class="secttl">Priorities</div>
-      ${CHIP_DEFS.map(([id, label]) => `<button class="chip ${OB.chips.includes(id) ? 'on' : ''}" data-chip="${id}">${label}</button>`).join('')}</div>
-      <div class="card"><div class="secttl">Your kitchen</div>
-      ${EQUIP_DEFS.map(([id, label]) => `<button class="chip ${OB.equip.includes(id) ? 'on' : ''}" data-equip="${id}">${label}</button>`).join('')}</div>
-      <div class="card"><div class="secttl">Diet</div>
-      ${DIET_DEFS.map(([id, label]) => `<button class="chip ${OB.diet === id ? 'on' : ''}" data-diet="${id}">${label}</button>`).join('')}</div>
-      <div class="card"><div class="secttl">Never include — allergies & dislikes (hard exclude)</div>
-      ${COMMON_EXCLUDES.map(x => `<button class="chip ${OB.excludes.includes(x) ? 'on' : ''}" data-ex="${x}">${OB.excludes.includes(x) ? '✕ ' : ''}${x}</button>`).join('')}
-      <div id="obCustomEx">${OB.excludes.filter(x => !COMMON_EXCLUDES.includes(x)).map(x => `<button class="chip on" data-ex="${esc(x)}">✕ ${esc(x)}</button>`).join('')}</div>
-      <input type="text" id="obExInput" placeholder="Add your own — e.g. olives, peanuts, cilantro">
-      <button class="btn small ghost" id="obExAdd">+ Add to never-include</button></div>
+      <p class="step">Step 3 of 3 — dislikes and allergies are hard filters, not suggestions. Every group takes your own entries too — add what fits your kitchen and your table.</p>
+      ${chipGroupsHTML(OB, 'ob')}
       <button class="btn" id="obCreate">Create my plan</button>
       <button class="btn ghost" id="obBack">Back</button>`;
-    const tog = (arr, v) => arr.includes(v) ? arr.filter(x => x !== v) : arr.concat(v);
-    $app.querySelectorAll('[data-chip]').forEach(b => b.onclick = () => { OB.chips = tog(OB.chips, b.dataset.chip); viewOnboarding(); });
-    $app.querySelectorAll('[data-equip]').forEach(b => b.onclick = () => { OB.equip = tog(OB.equip, b.dataset.equip); viewOnboarding(); });
-    $app.querySelectorAll('[data-diet]').forEach(b => b.onclick = () => { OB.diet = b.dataset.diet; viewOnboarding(); });
-    $app.querySelectorAll('[data-ex]').forEach(b => b.onclick = () => { OB.excludes = tog(OB.excludes, b.dataset.ex); viewOnboarding(); });
-    document.getElementById('obExAdd').onclick = () => { const v = document.getElementById('obExInput').value.trim(); if (v && !OB.excludes.includes(v)) { OB.excludes.push(v); viewOnboarding(); } };
+    wireChipGroups(OB, 'ob', viewOnboarding);
     document.getElementById('obBack').onclick = () => { OB.step = 2; viewOnboarding(); };
     document.getElementById('obCreate').onclick = () => {
       S.prefs = { store: OB.store, budget: OB.budget, people: OB.people, days: OB.days.slice(), meals: OB.meals.slice(),
@@ -430,7 +555,7 @@ function quickSearch() {
     const blocked = blockedSet(S.prefs.excludes);
     const equip = new Set(S.prefs.equip || []);
     pool = pool.filter(r => passesDiet(r, S.prefs.diet)
-      && !(r.equip || []).some(e => !equip.has(e))
+      && recipeEquipOK(r, equip)
       && !r.ingredients.some(i => ingredientBlocked(i.n, blocked)));
   }
   if (QK.meal !== 'any') pool = pool.filter(r => mealOf(r) === QK.meal);
@@ -451,7 +576,7 @@ function quickSearch() {
 function quickPrefsNoteHTML() {
   if (!S.prefs) return '';
   const bits = [];
-  if (S.prefs.diet && S.prefs.diet !== 'everything') bits.push('diet: ' + (DIET_DEFS.find(([id]) => id === S.prefs.diet) || [])[1]);
+  if (S.prefs.diet && S.prefs.diet !== 'everything') bits.push('diet: ' + dietLabel(S.prefs.diet));
   if (S.prefs.excludes && S.prefs.excludes.length) bits.push('never include: ' + S.prefs.excludes.join(', '));
   if (S.prefs.equip && S.prefs.equip.length) bits.push('your kitchen kit');
   if (!bits.length && !QK.usePrefs) return '';
@@ -572,17 +697,7 @@ function viewSetup() {
     ${DAYS.map(d => `<button class="chip ${SU.days.includes(d) ? 'on' : ''}" data-suday="${d}">${d}</button>`).join('')}</div>
     <div class="card"><div class="muted" style="margin-bottom:6px">Meals to plan</div>
     ${MEAL_DEFS.map(([id, label]) => `<button class="chip ${SU.meals.includes(id) ? 'on' : ''}" data-sumeal="${id}">${label}</button>`).join('')}</div>
-    <div class="card"><div class="secttl">Priorities</div>
-    ${CHIP_DEFS.map(([id, label]) => `<button class="chip ${SU.chips.includes(id) ? 'on' : ''}" data-suchip="${id}">${label}</button>`).join('')}</div>
-    <div class="card"><div class="secttl">Your kitchen</div>
-    ${EQUIP_DEFS.map(([id, label]) => `<button class="chip ${SU.equip.includes(id) ? 'on' : ''}" data-suequip="${id}">${label}</button>`).join('')}</div>
-    <div class="card"><div class="secttl">Diet</div>
-    ${DIET_DEFS.map(([id, label]) => `<button class="chip ${SU.diet === id ? 'on' : ''}" data-sudiet="${id}">${label}</button>`).join('')}</div>
-    <div class="card"><div class="secttl">Never include — allergies & dislikes (hard exclude)</div>
-    ${COMMON_EXCLUDES.map(x => `<button class="chip ${SU.excludes.includes(x) ? 'on' : ''}" data-suex="${esc(x)}">${SU.excludes.includes(x) ? '✕ ' : ''}${esc(x)}</button>`).join('')}
-    ${SU.excludes.filter(x => !COMMON_EXCLUDES.includes(x)).map(x => `<button class="chip on" data-suex="${esc(x)}">✕ ${esc(x)}</button>`).join('')}
-    <input type="text" id="suExInput" placeholder="Add your own — e.g. olives, peanuts, cilantro">
-    <button class="btn small ghost" id="suExAdd">+ Add to never-include</button></div>
+    ${chipGroupsHTML(SU, 'su')}
     <button class="btn" id="suSave">Save setup</button>
     <div class="card danger"><div class="secttl">⚠ Reset app data</div>
     <p class="muted">This is the ONLY destructive button in RetroWhipp. It deletes exactly this, and nothing else lives anywhere else:<br>
@@ -591,6 +706,7 @@ function viewSetup() {
     · ${S.favorites.length} favorite(s)<br>
     · ${S.customRecipes.length} recipe(s) you created or saved online<br>
     · ${S.customIngredients.length} ingredient(s) you added<br>
+    · ${S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length} of your own priorities / kitchen items / diets<br>
     · pantry stock (${Object.keys(S.pantry).length} item(s)) and your insights settings</p>
     <button class="btn dangerbtn" id="suReset">Reset app data</button></div>
     <p class="muted" style="text-align:center">RetroWhipp ${APP_VERSION}</p>`;
@@ -600,11 +716,7 @@ function viewSetup() {
   $app.querySelectorAll('[data-supeople]').forEach(b => b.onclick = () => { SU.people = +b.dataset.supeople; viewSetup(); });
   $app.querySelectorAll('[data-suday]').forEach(b => b.onclick = () => { const d = b.dataset.suday; SU.days = SU.days.includes(d) ? SU.days.filter(x => x !== d) : DAYS.filter(x => SU.days.includes(x) || x === d); viewSetup(); });
   $app.querySelectorAll('[data-sumeal]').forEach(b => b.onclick = () => { const m = b.dataset.sumeal; SU.meals = SU.meals.includes(m) ? SU.meals.filter(x => x !== m) : MEAL_ORDER.filter(x => SU.meals.includes(x) || x === m); viewSetup(); });
-  $app.querySelectorAll('[data-suchip]').forEach(b => b.onclick = () => { SU.chips = tog(SU.chips, b.dataset.suchip); viewSetup(); });
-  $app.querySelectorAll('[data-suequip]').forEach(b => b.onclick = () => { SU.equip = tog(SU.equip, b.dataset.suequip); viewSetup(); });
-  $app.querySelectorAll('[data-sudiet]').forEach(b => b.onclick = () => { SU.diet = b.dataset.sudiet; viewSetup(); });
-  $app.querySelectorAll('[data-suex]').forEach(b => b.onclick = () => { SU.excludes = tog(SU.excludes, b.dataset.suex); viewSetup(); });
-  document.getElementById('suExAdd').onclick = () => { const v = document.getElementById('suExInput').value.trim(); if (v && !SU.excludes.includes(v)) { SU.excludes.push(v); viewSetup(); } };
+  wireChipGroups(SU, 'su', viewSetup);
   document.getElementById('suSave').onclick = () => {
     if (!SU.days.length) { toast('Pick at least one cooking day'); return; }
     if (!SU.meals.length) { toast('Pick at least one meal to plan'); return; }
@@ -623,7 +735,7 @@ function viewSetup() {
     SU = null; save(); toast(msg); goHome({ name: 'plan' });
   };
   document.getElementById('suReset').onclick = () => {
-    const list = 'Really reset RetroWhipp?\n\nThis deletes: your setup, ' + S.plans.length + ' saved week plan(s), ' + S.favorites.length + ' favorite(s), ' + S.customRecipes.length + ' of your recipes, ' + S.customIngredients.length + ' of your ingredients, pantry stock and insights settings.\n\nThere is no undo.';
+    const list = 'Really reset RetroWhipp?\n\nThis deletes: your setup, ' + S.plans.length + ' saved week plan(s), ' + S.favorites.length + ' favorite(s), ' + S.customRecipes.length + ' of your recipes, ' + S.customIngredients.length + ' of your ingredients, ' + (S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length) + ' of your own priorities/kitchen items/diets, pantry stock and insights settings.\n\nThere is no undo.';
     if (!confirm(list)) return;
     localStorage.removeItem(LS_KEY); S = freshState(); OB = null; stashPrefs = null; SU = null;
     QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false };
@@ -1103,9 +1215,11 @@ function viewCreate() {
     <div class="card"><div class="secttl">Diet (hard filters — the planner respects these)</div>
     ${DIET_DEFS.filter(([id]) => id !== 'everything').map(([id, label]) => `<button class="chip ${CR.diet.includes(id) ? 'on' : ''}" data-crdiet="${id}" type="button">${label}</button>`).join('')}</div>
     <div class="card"><div class="secttl">Priorities it fits</div>
-    ${CHIP_DEFS.map(([id, label]) => `<button class="chip ${CR.tags.includes(id) ? 'on' : ''}" data-crtag="${id}" type="button">${label}</button>`).join('')}</div>
+    ${CHIP_DEFS.map(([id, label]) => `<button class="chip ${CR.tags.includes(id) ? 'on' : ''}" data-crtag="${id}" type="button">${label}</button>`).join('')}
+    ${S.customOptions.priorities.map(name => `<button class="chip ${CR.tags.includes(name) ? 'on' : ''}" data-crtag="${esc(name)}" type="button">${esc(name)}</button>`).join('')}</div>
     <div class="card"><div class="secttl">Kitchen it needs</div>
-    ${EQUIP_DEFS.map(([id, label]) => `<button class="chip ${CR.equip.includes(id) ? 'on' : ''}" data-crequip="${id}" type="button">${label}</button>`).join('')}</div>
+    ${EQUIP_DEFS.map(([id, label]) => `<button class="chip ${CR.equip.includes(id) ? 'on' : ''}" data-crequip="${id}" type="button">${label}</button>`).join('')}
+    ${S.customOptions.equipment.map(name => `<button class="chip ${CR.equip.includes(name) ? 'on' : ''}" data-crequip="${esc(name)}" type="button">${esc(name)}</button>`).join('')}</div>
     <div class="minirow"><div><label class="flabel">Calories (optional)</label><input type="text" id="crKcal" placeholder="550" inputmode="numeric" value="${esc(CR.kcal)}"></div>
     <div><label class="flabel">Protein g</label><input type="text" id="crPro" placeholder="30" inputmode="numeric" value="${esc(CR.pro)}"></div>
     <div><label class="flabel">Carbs g</label><input type="text" id="crCarbs" placeholder="50" inputmode="numeric" value="${esc(CR.carbs)}"></div>

@@ -78,4 +78,6 @@ select.daypick{width:auto;display:inline-block;margin:0}
 .pathcard{padding:20px 14px;font-size:17px}
 .card.danger{border:1px solid #8a3a28;background:#2a1712}
 .btn.dangerbtn{background:#e0654f;color:#fff}
+.chipwrap{display:inline-flex;align-items:center}
+.chipdel{padding:8px 9px;margin-left:-4px;color:#e0654f;font-weight:800}
 .card.curstore{outline:2px solid var(--acc)}
