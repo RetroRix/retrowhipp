@@ -3,7 +3,7 @@
 'use strict';
 
 /* ---------- state ---------- */
-const APP_VERSION = 'v8';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
+const APP_VERSION = 'v9';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -380,7 +380,7 @@ function go(v) {
   view = v; render(); window.scrollTo(0, 0);
 }
 function goHome(v) { histStack = []; view = v; render(); window.scrollTo(0, 0); }  // tab roots / completed flows
-const BACK_FALLBACK = { recipe: 'plan', swap: 'plan', grocery: 'plan', insights: 'plan', library: 'plan',
+const BACK_FALLBACK = { onboarding: 'start', recipe: 'plan', swap: 'plan', grocery: 'plan', insights: 'plan', library: 'plan',
                         favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library',
                         online: 'library', onlinepreview: 'online', quickrecipe: 'quick', setup: 'plan', compare: 'grocery', addstore: 'setup' };
 function goBack() {
@@ -532,9 +532,11 @@ function viewOnboarding() {
       ${storeListHTML(OB.store, 'ob')}
       <p class="muted">Switch stores any week — your tastes, diet and dislikes carry over.</p>
       <button class="btn" id="obNext">Continue</button>
-      ${stashPrefs ? `<button class="btn ghost" id="obBackPlan">‹ Back to my plan</button>` : ''}`;
+      ${stashPrefs ? `<button class="btn ghost" id="obBackPlan">‹ Back to my plan</button>` : `<button class="btn ghost" id="obBack">‹ Back</button>`}`;
     wireStoreList(OB, 'ob', viewOnboarding, 'ob');
     document.getElementById('obNext').onclick = () => { OB.step = 2; viewOnboarding(); window.scrollTo(0,0); };
+    const bb1 = document.getElementById('obBack');
+    if (bb1) bb1.onclick = () => { OB = null; goBack(); };   // step 1 is a screen like any other: Back returns to whoever sent you here (the start screen), and nothing is written to prefs on the way
     const bp = document.getElementById('obBackPlan');
     if (bp) bp.onclick = () => { S.prefs = stashPrefs; stashPrefs = null; OB = null; save(); goHome({ name: 'plan' }); };
   } else if (OB.step === 2) {
@@ -990,7 +992,7 @@ function viewPlan() {
 /* ---------- recipe detail ---------- */
 function viewRecipe() {
   const plan = S.plans.find(p => p.id === view.planId) || currentPlan();
-  const day = plan.days[view.dayIdx]; const r = recipeById(day.recipeId);
+  const day = plan && plan.days[view.dayIdx]; const r = day && recipeById(day.recipeId);
   if (!r) { toast('That recipe is no longer in your library'); goBack(); return; }
   const fav = S.favorites.includes(r.id);
   const mult = day.servings / plan.people; // servings scaler relative to plan size
@@ -1018,7 +1020,8 @@ function fmtQty(q) { return (Math.round(q * 100) / 100).toString(); }
 /* ---------- swap ---------- */
 function viewSwap() {
   const plan = S.plans.find(p => p.id === view.planId); const dayIdx = view.dayIdx;
-  const cur = recipeById(plan.days[dayIdx].recipeId);
+  const cur = plan && plan.days[dayIdx] && recipeById(plan.days[dayIdx].recipeId);
+  if (!cur) { toast('That day is no longer in the plan'); goBack(); return; }
   const cands = swapCandidates(S.prefs, plan, dayIdx);
   $app.innerHTML = `${backBtnHTML('Back')}
     <h1>Swap ${plan.days[dayIdx].day}'s ${mealLabel(plan.days[dayIdx].meal || 'dinner').toLowerCase()}</h1><p class="step">Now: ${esc(cur.name)} · ${money(cur.cps)}/person. Alternatives re-checked against your remaining budget and filters.</p>
@@ -1217,7 +1220,8 @@ function viewLibrary() {
   document.getElementById('toSetup2').onclick = () => { SU = null; go({ name: 'setup' }); };
 }
 function viewFavPick() {
-  const plan = currentPlan(); const r = recipeById(view.recipeId); if (!plan || !r) return;
+  const plan = currentPlan(); const r = recipeById(view.recipeId);
+  if (!plan || !r) { toast('Nothing to slot in right now'); goBack(); return; }
   const mt = mealOf(r);
   const multi = new Set(plan.days.map(d => d.meal || 'dinner')).size > 1;
   const slots = plan.days.map((d, i) => ({ d, i })).filter(x => (x.d.meal || 'dinner') === mt);
