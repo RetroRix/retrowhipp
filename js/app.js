@@ -3,6 +3,7 @@
 'use strict';
 
 /* ---------- state ---------- */
+const APP_VERSION = 'v5';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -40,8 +41,10 @@ let libFailed = false;
 function loadLibrary() {
   fetch('data/library.json?v=1')
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-    .then(arr => { LIBRARY = Array.isArray(arr) ? arr : []; libLoaded = true; if (S.prefs && view.name === 'library') render(); })
-    .catch(() => { libFailed = true; if (S.prefs && view.name === 'library') render(); });
+    .then(arr => { LIBRARY = Array.isArray(arr) ? arr : []; libLoaded = true;
+      if (view.name === 'library') render();
+      if (view.name === 'quick' && QK.searched) { quickSearch(); render(); } })
+    .catch(() => { libFailed = true; if (view.name === 'library') render(); });
 }
 const allRecipes = () => RECIPES.concat(LIBRARY, S.customRecipes);
 const recipeById = id => allRecipes().find(r => r.id === id);
@@ -266,12 +269,13 @@ function go(v) {
 function goHome(v) { histStack = []; view = v; render(); window.scrollTo(0, 0); }  // tab roots / completed flows
 const BACK_FALLBACK = { recipe: 'plan', swap: 'plan', grocery: 'plan', insights: 'plan', library: 'plan',
                         favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library',
-                        online: 'library', onlinepreview: 'online' };
+                        online: 'library', onlinepreview: 'online', quickrecipe: 'quick', setup: 'plan', compare: 'grocery' };
 function goBack() {
   const prev = histStack.pop();
   if (prev) { view = prev; render(); window.scrollTo(0, 0); return; }
   if (view.name === 'swap') { view = { name: 'recipe', planId: view.planId, dayIdx: view.dayIdx }; }
-  else view = { name: BACK_FALLBACK[view.name] || 'plan' };
+  else if (view.name === 'quick') { view = { name: S.prefs ? 'plan' : 'start' }; }
+  else view = { name: BACK_FALLBACK[view.name] || (S.prefs ? 'plan' : 'start') };
   render(); window.scrollTo(0, 0);
 }
 const backBtnHTML = (label) => `<button class="btn small ghost backbtn" id="backBtn">‹ ${label || 'Back'}</button>`;
@@ -279,14 +283,27 @@ function wireBack() { const b = document.getElementById('backBtn'); if (b) b.onc
 function render() {
   const hasPrefs = !!S.prefs;
   $tabs.style.display = hasPrefs ? 'flex' : 'none';
-  const tabFor = { recipe: 'plan', swap: 'plan', favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library', online: 'library', onlinepreview: 'library' }[view.name] || view.name;
+  const tabFor = { recipe: 'plan', swap: 'plan', quick: 'plan', quickrecipe: 'plan', setup: 'plan', compare: 'grocery', favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library', online: 'library', onlinepreview: 'library' }[view.name] || view.name;
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === tabFor));
-  if (!hasPrefs) return viewOnboarding();
+  if (!hasPrefs) {
+    /* No setup yet: the start screen offers both paths, and Quick mode works
+       with zero onboarding — it never writes prefs. */
+    switch (view.name) {
+      case 'onboarding': return viewOnboarding();
+      case 'quick': return viewQuick();
+      case 'quickrecipe': return viewQuickRecipe();
+      default: return viewStart();
+    }
+  }
   switch (view.name) {
     case 'plan': return viewPlan();
     case 'recipe': return viewRecipe();
     case 'swap': return viewSwap();
     case 'grocery': return viewGrocery();
+    case 'compare': return viewCompare();
+    case 'setup': return viewSetup();
+    case 'quick': return viewQuick();
+    case 'quickrecipe': return viewQuickRecipe();
     case 'insights': return viewInsights();
     case 'library': return viewLibrary();
     case 'favpick': return viewFavPick();
@@ -380,6 +397,279 @@ function viewGenerating(weekStartISO, offsetWeeks) {
   }, 1500);
 }
 
+/* ---------- start screen: two paths, nothing locked in ---------- */
+function viewStart() {
+  $app.innerHTML = `<div class="logo">RetroWhipp</div><h1>What's the move?</h1>
+    <p class="step">Two ways in — plan a whole week, or just hunt for a recipe. Nothing you pick here locks you into anything.</p>
+    <button class="store pathcard" id="pathPlan"><span>📅 Plan my week</span><small>the full flow — store, budget, tastes</small></button>
+    <button class="store pathcard" id="pathQuick"><span>🔍 Just find recipes</span><small>search by the ingredients you have</small></button>
+    <p class="muted">RetroWhipp ${APP_VERSION} · No account, no tracking — your data stays on this device.</p>`;
+  document.getElementById('pathPlan').onclick = () => { OB = null; go({ name: 'onboarding' }); };
+  document.getElementById('pathQuick').onclick = () => go({ name: 'quick' });
+}
+
+/* ---------- quick mode: recipe ideas from ingredients, no setup ---------- */
+/* Quick mode NEVER writes prefs/store/budget. It reads saved prefs only to
+   offer them as optional silent filters (with a visible note + opt-out). */
+let QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false };
+function termMatch(ingName, term) {
+  const t = String(term || '').trim().toLowerCase(); if (!t) return false;
+  const words = ingName.toLowerCase().split(/[^a-z]+/).map(stem);
+  if (words.includes(stem(t))) return true;
+  if (t.includes(' ')) return t.split(/\s+/).every(w => words.includes(stem(w)) || ingName.toLowerCase().includes(w));
+  return ingName.toLowerCase().includes(t);
+}
+function quickTerms() {
+  const fromText = QK.text.split(',').map(s => s.trim()).filter(Boolean);
+  return Array.from(new Set(QK.ings.concat(fromText).map(s => s.toLowerCase())));
+}
+function quickSearch() {
+  const terms = quickTerms();
+  let pool = allRecipes();
+  if (S.prefs && QK.usePrefs) {
+    const blocked = blockedSet(S.prefs.excludes);
+    const equip = new Set(S.prefs.equip || []);
+    pool = pool.filter(r => passesDiet(r, S.prefs.diet)
+      && !(r.equip || []).some(e => !equip.has(e))
+      && !r.ingredients.some(i => ingredientBlocked(i.n, blocked)));
+  }
+  if (QK.meal !== 'any') pool = pool.filter(r => mealOf(r) === QK.meal);
+  if (QK.maxTime) pool = pool.filter(r => r.time <= QK.maxTime);
+  const scored = [];
+  pool.forEach(r => {
+    const used = terms.filter(t => r.ingredients.some(i => termMatch(i.n, t)));
+    if (terms.length && !used.length) return;
+    scored.push({ r, used, missing: terms.filter(t => !used.includes(t)) });
+  });
+  scored.sort((a, b) => b.used.length - a.used.length
+    || (S.prefs ? staticScore(b.r, S.prefs) - staticScore(a.r, S.prefs) : 0)
+    || a.r.time - b.r.time || a.r.name.localeCompare(b.r.name));
+  QK.total = scored.length;
+  QK.results = scored.slice(0, 60);
+  QK.searched = true;
+}
+function quickPrefsNoteHTML() {
+  if (!S.prefs) return '';
+  const bits = [];
+  if (S.prefs.diet && S.prefs.diet !== 'everything') bits.push('diet: ' + (DIET_DEFS.find(([id]) => id === S.prefs.diet) || [])[1]);
+  if (S.prefs.excludes && S.prefs.excludes.length) bits.push('never include: ' + S.prefs.excludes.join(', '));
+  if (S.prefs.equip && S.prefs.equip.length) bits.push('your kitchen kit');
+  if (!bits.length && !QK.usePrefs) return '';
+  return `<div class="card"><p class="muted" style="margin:2px 0">${QK.usePrefs
+    ? '🔎 Your saved filters are ON for this search' + (bits.length ? ' (' + esc(bits.join(' · ')) + ')' : '') + ' — results you would never plan are hidden.'
+    : '🔎 Your saved filters are OFF for this search — everything in the pool can show up.'}</p>
+    <button class="chip" id="qTogPrefs">${QK.usePrefs ? 'Ignore my usual filters' : 'Use my usual filters'}</button></div>`;
+}
+function viewQuick() {
+  const terms = quickTerms();
+  $app.innerHTML = `${backBtnHTML('Back')}
+    <div class="logo">RetroWhipp</div><h1>Just find recipes</h1>
+    <p class="step">What's in the fridge? No store, no budget, no plan — just ideas.</p>
+    <div class="minirow"><input type="text" id="qText" placeholder="e.g. chicken, spinach, rice" value="${esc(QK.text)}"><button class="chip" id="qAdd" type="button">+ Add</button></div>
+    ${QK.ings.length ? `<div>${QK.ings.map((t, i) => `<button class="chip on" data-qing="${i}">✕ ${esc(t)}</button>`).join('')}</div>` : ''}
+    <label class="flabel">Meal</label>
+    <div><button class="chip ${QK.meal === 'any' ? 'on' : ''}" data-qmeal="any">Any</button>${MEAL_DEFS.map(([id, label]) => `<button class="chip ${QK.meal === id ? 'on' : ''}" data-qmeal="${id}">${label}</button>`).join('')}</div>
+    <label class="flabel">Max time</label>
+    <div>${[[0,'Any time'],[15,'≤ 15 min'],[30,'≤ 30 min'],[45,'≤ 45 min'],[60,'≤ 60 min']].map(([v, l]) => `<button class="chip ${QK.maxTime === v ? 'on' : ''}" data-qtime="${v}">${l}</button>`).join('')}</div>
+    ${quickPrefsNoteHTML()}
+    <button class="btn" id="qGo">Find recipes</button>
+    ${!libLoaded && !libFailed ? '<p class="muted">The big library is still loading — results below start with built-ins + yours and fill in.</p>' : ''}
+    ${libFailed ? '<p class="muted">The big library could not load (offline?) — searching built-ins + your recipes.</p>' : ''}
+    <div id="qResults">${quickResultsHTML(terms)}</div>`;
+  wireBack();
+  const tog = document.getElementById('qTogPrefs');
+  if (tog) tog.onclick = () => { QK.usePrefs = !QK.usePrefs; if (QK.searched) quickSearch(); viewQuick(); };
+  const addFromText = () => {
+    const v = document.getElementById('qText').value;
+    v.split(',').map(s => s.trim()).filter(Boolean).forEach(t => { if (!QK.ings.includes(t)) QK.ings.push(t); });
+    QK.text = ''; if (QK.searched) quickSearch(); viewQuick();
+  };
+  document.getElementById('qAdd').onclick = addFromText;
+  document.getElementById('qText').addEventListener('keydown', e => { if (e.key === 'Enter') addFromText(); });
+  $app.querySelectorAll('[data-qing]').forEach(b => b.onclick = () => { QK.ings.splice(+b.dataset.qing, 1); if (QK.searched) quickSearch(); viewQuick(); });
+  $app.querySelectorAll('[data-qmeal]').forEach(b => b.onclick = () => { QK.text = document.getElementById('qText').value; QK.meal = b.dataset.qmeal; if (QK.searched) quickSearch(); viewQuick(); });
+  $app.querySelectorAll('[data-qtime]').forEach(b => b.onclick = () => { QK.text = document.getElementById('qText').value; QK.maxTime = +b.dataset.qtime; if (QK.searched) quickSearch(); viewQuick(); });
+  document.getElementById('qGo').onclick = () => { QK.text = document.getElementById('qText').value; quickSearch(); viewQuick(); window.scrollTo(0, document.body.scrollHeight); };
+  $app.querySelectorAll('[data-qres]').forEach(el => el.onclick = () => go({ name: 'quickrecipe', recipeId: el.dataset.qres, servings: S.prefs ? S.prefs.people : 4 }));
+  $app.querySelectorAll('[data-qfav]').forEach(b => b.onclick = e => {
+    e.stopPropagation(); const id = b.dataset.qfav;
+    S.favorites = S.favorites.includes(id) ? S.favorites.filter(x => x !== id) : S.favorites.concat(id); save(); viewQuick();
+  });
+}
+function quickResultsHTML(terms) {
+  if (!QK.searched) return '<div class="empty">Type the ingredients you have, then hit Find recipes.<br>Leave it blank and you just get the pool, fastest first.</div>';
+  if (!QK.results.length) return '<div class="empty">Nothing in the pool uses those ingredients with these settings. Remove an ingredient, widen the meal or time, or ignore your usual filters.</div>';
+  const head = `<p class="muted">Showing ${QK.results.length} of ${QK.total} matches${terms.length ? ' — ranked by how many of your ingredients each recipe uses' : ''}.</p>`;
+  return head + QK.results.map(({ r, used, missing }) => `<div class="meal" data-qres="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}" loading="lazy">
+    <div><b>${esc(r.name)}</b><span>${mealLabel(mealOf(r))} · ${r.time} min · ${r.kcal} kcal</span>
+    ${terms.length ? `<br><span style="color:var(--acc)">uses ${used.length} of your ${terms.length} ingredients</span>${missing.length ? `<br><span>you'd still need: ${esc(missing.slice(0, 3).join(', '))}${missing.length > 3 ? '…' : ''}</span>` : ''}` : ''}</div>
+    <div class="pp"><b>${money(r.cps)}</b><span>per person</span><br><button class="chip" data-qfav="${r.id}">${S.favorites.includes(r.id) ? '♥' : '♡'}</button></div></div>`).join('');
+}
+function viewQuickRecipe() {
+  const r = recipeById(view.recipeId);
+  if (!r) { toast('That recipe could not be found'); goBack(); return; }
+  const servings = view.servings || 4;
+  const storeId = S.prefs ? S.prefs.store : 'walmart';
+  const fav = S.favorites.includes(r.id);
+  const plan = currentPlan();
+  $app.innerHTML = `${backBtnHTML('Back to results')}
+    <h1>${esc(r.name)}</h1><p class="step">${mealLabel(mealOf(r))} · ${r.time} min · Serves <span>${servings}</span>
+    <button class="chip" id="qrMinus">−</button> <button class="chip" id="qrPlus">+</button></p>
+    <img class="heroimg" src="${esc(r.img)}" alt="${esc(r.name)}">
+    <div class="kv"><div><b>${r.kcal}</b><span>kcal</span></div><div><b>${r.pro}g</b><span>protein</span></div><div><b>${r.carbs}g</b><span>carbs</span></div><div><b>${r.fat}g</b><span>fat</span></div><div><b>${money(r.cps)}</b><span>per person</span></div></div>
+    ${r.est ? `<p class="muted">${r.lib ? 'Library recipe' : 'Online recipe'} — nutrition &amp; cost estimated from its ingredients (${PRICEBOOK.tier}).${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : ''}</p>` : ''}
+    <div class="card"><div class="secttl">Ingredients — what you need</div><ul class="ing">
+    ${r.ingredients.map(i => `<li>${esc(i.n)} — ${fmtQty(i.q * servings)} ${esc(i.u)} <span class="muted">(${esc(priceFor(i, storeId).packLabel)}, ${money(priceFor(i, storeId).packPrice)} · ${PRICEBOOK.tier})</span></li>`).join('')}</ul>
+    <p class="muted">Pack prices shown at ${storeById(storeId).name}${S.prefs ? '' : ' (the default — set your store in setup to change it)'} · ${PRICEBOOK.source}, ${PRICEBOOK.date}.</p></div>
+    <div class="card"><div class="secttl">Steps</div><ol class="steps">${r.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>
+    <button class="btn" id="qrPlan">${plan ? 'Add to my plan' : '♡ Save it for a plan'}</button>
+    <button class="btn ghost" id="qrFav">${fav ? '♥ Favorited' : '♡ Save favorite'}</button>`;
+  wireBack();
+  document.getElementById('qrMinus').onclick = () => { view.servings = Math.max(1, servings - 1); viewQuickRecipe(); };
+  document.getElementById('qrPlus').onclick = () => { view.servings = Math.min(12, servings + 1); viewQuickRecipe(); };
+  document.getElementById('qrFav').onclick = () => { S.favorites = fav ? S.favorites.filter(x => x !== r.id) : S.favorites.concat(r.id); save(); viewQuickRecipe(); };
+  document.getElementById('qrPlan').onclick = () => {
+    if (plan) { go({ name: 'favpick', recipeId: r.id }); return; }
+    /* No plan yet: the robust route is favorite-it — it waits in the Library
+       and can be slotted the moment a week exists. */
+    if (!S.favorites.includes(r.id)) { S.favorites.push(r.id); save(); }
+    toast('Saved to favorites — plan a week and it can slot in from the Library');
+    viewQuickRecipe();
+  };
+}
+
+/* ---------- re-pricing without regenerating ---------- */
+/* Rebuild a plan's grocery items at another store's prices. The meals do not
+   change; ticked-off state survives (matched by ingredient + unit). */
+function repricePlan(plan, storeId) {
+  const checked = new Map();
+  (plan.items || []).forEach(it => checked.set(it.name + '|' + it.unit, it.checked));
+  plan.store = storeId;
+  plan.items = aggregateItems(plan);
+  plan.items.forEach(it => { if (checked.get(it.name + '|' + it.unit)) it.checked = true; });
+  plan.basketTotal = +plan.items.reduce((t, i) => t + i.price, 0).toFixed(2);
+  plan.carryover = storeById(storeId).bulk ? +Math.max(0, plan.basketTotal - plan.consumedTotal).toFixed(2) : 0;
+}
+
+/* ---------- my setup: everything editable, nothing locked in ---------- */
+let SU = null;
+function viewSetup() {
+  if (!S.prefs) { view = { name: 'start' }; render(); return; }
+  if (!SU) { SU = JSON.parse(JSON.stringify(S.prefs)); if (!Array.isArray(SU.meals) || !SU.meals.length) SU.meals = ['dinner']; }
+  const tog = (arr, v) => arr.includes(v) ? arr.filter(x => x !== v) : arr.concat(v);
+  $app.innerHTML = `${backBtnHTML('Back')}
+    <div class="logo">RetroWhipp</div><h1>My setup</h1>
+    <p class="step">Change anything, any time. Saving never erases your favorites, your recipes, your ingredients, past weeks or insights — new settings apply to the next plan, and a store change re-prices this week's list in place (same meals).</p>
+    <div class="card"><div class="secttl">Store</div>
+    ${STORES.map(s => `<button class="store ${SU.store === s.id ? 'sel' : ''}" data-sustore="${s.id}">${s.icon} ${s.name} <small>${s.sub}</small></button>`).join('')}</div>
+    <div class="card"><div class="muted">Weekly budget</div>
+    <div class="big" id="suBudgetVal">$${SU.budget}</div>
+    <input type="range" id="suBudget" min="25" max="250" step="5" value="${SU.budget}">
+    <div class="muted">$25 — $250</div></div>
+    <div class="card"><div class="muted" style="margin-bottom:6px">Cooking for</div>
+    ${[1,2,3,4,5,6].map(n => `<button class="chip ${SU.people === n ? 'on' : ''}" data-supeople="${n}">${n} ${n === 1 ? 'person' : 'people'}</button>`).join('')}</div>
+    <div class="card"><div class="muted" style="margin-bottom:6px">Cooking days</div>
+    ${DAYS.map(d => `<button class="chip ${SU.days.includes(d) ? 'on' : ''}" data-suday="${d}">${d}</button>`).join('')}</div>
+    <div class="card"><div class="muted" style="margin-bottom:6px">Meals to plan</div>
+    ${MEAL_DEFS.map(([id, label]) => `<button class="chip ${SU.meals.includes(id) ? 'on' : ''}" data-sumeal="${id}">${label}</button>`).join('')}</div>
+    <div class="card"><div class="secttl">Priorities</div>
+    ${CHIP_DEFS.map(([id, label]) => `<button class="chip ${SU.chips.includes(id) ? 'on' : ''}" data-suchip="${id}">${label}</button>`).join('')}</div>
+    <div class="card"><div class="secttl">Your kitchen</div>
+    ${EQUIP_DEFS.map(([id, label]) => `<button class="chip ${SU.equip.includes(id) ? 'on' : ''}" data-suequip="${id}">${label}</button>`).join('')}</div>
+    <div class="card"><div class="secttl">Diet</div>
+    ${DIET_DEFS.map(([id, label]) => `<button class="chip ${SU.diet === id ? 'on' : ''}" data-sudiet="${id}">${label}</button>`).join('')}</div>
+    <div class="card"><div class="secttl">Never include — allergies & dislikes (hard exclude)</div>
+    ${COMMON_EXCLUDES.map(x => `<button class="chip ${SU.excludes.includes(x) ? 'on' : ''}" data-suex="${esc(x)}">${SU.excludes.includes(x) ? '✕ ' : ''}${esc(x)}</button>`).join('')}
+    ${SU.excludes.filter(x => !COMMON_EXCLUDES.includes(x)).map(x => `<button class="chip on" data-suex="${esc(x)}">✕ ${esc(x)}</button>`).join('')}
+    <input type="text" id="suExInput" placeholder="Add your own — e.g. olives, peanuts, cilantro">
+    <button class="btn small ghost" id="suExAdd">+ Add to never-include</button></div>
+    <button class="btn" id="suSave">Save setup</button>
+    <div class="card danger"><div class="secttl">⚠ Reset app data</div>
+    <p class="muted">This is the ONLY destructive button in RetroWhipp. It deletes exactly this, and nothing else lives anywhere else:<br>
+    · your setup (store, budget, tastes, diet, never-include list)<br>
+    · ${S.plans.length} saved week plan(s) and their grocery lists<br>
+    · ${S.favorites.length} favorite(s)<br>
+    · ${S.customRecipes.length} recipe(s) you created or saved online<br>
+    · ${S.customIngredients.length} ingredient(s) you added<br>
+    · pantry stock (${Object.keys(S.pantry).length} item(s)) and your insights settings</p>
+    <button class="btn dangerbtn" id="suReset">Reset app data</button></div>
+    <p class="muted" style="text-align:center">RetroWhipp ${APP_VERSION}</p>`;
+  const bb = document.getElementById('backBtn'); if (bb) bb.onclick = () => { SU = null; goBack(); };
+  $app.querySelectorAll('[data-sustore]').forEach(b => b.onclick = () => { SU.store = b.dataset.sustore; viewSetup(); });
+  document.getElementById('suBudget').oninput = e => { SU.budget = +e.target.value; document.getElementById('suBudgetVal').textContent = '$' + SU.budget; };
+  $app.querySelectorAll('[data-supeople]').forEach(b => b.onclick = () => { SU.people = +b.dataset.supeople; viewSetup(); });
+  $app.querySelectorAll('[data-suday]').forEach(b => b.onclick = () => { const d = b.dataset.suday; SU.days = SU.days.includes(d) ? SU.days.filter(x => x !== d) : DAYS.filter(x => SU.days.includes(x) || x === d); viewSetup(); });
+  $app.querySelectorAll('[data-sumeal]').forEach(b => b.onclick = () => { const m = b.dataset.sumeal; SU.meals = SU.meals.includes(m) ? SU.meals.filter(x => x !== m) : MEAL_ORDER.filter(x => SU.meals.includes(x) || x === m); viewSetup(); });
+  $app.querySelectorAll('[data-suchip]').forEach(b => b.onclick = () => { SU.chips = tog(SU.chips, b.dataset.suchip); viewSetup(); });
+  $app.querySelectorAll('[data-suequip]').forEach(b => b.onclick = () => { SU.equip = tog(SU.equip, b.dataset.suequip); viewSetup(); });
+  $app.querySelectorAll('[data-sudiet]').forEach(b => b.onclick = () => { SU.diet = b.dataset.sudiet; viewSetup(); });
+  $app.querySelectorAll('[data-suex]').forEach(b => b.onclick = () => { SU.excludes = tog(SU.excludes, b.dataset.suex); viewSetup(); });
+  document.getElementById('suExAdd').onclick = () => { const v = document.getElementById('suExInput').value.trim(); if (v && !SU.excludes.includes(v)) { SU.excludes.push(v); viewSetup(); } };
+  document.getElementById('suSave').onclick = () => {
+    if (!SU.days.length) { toast('Pick at least one cooking day'); return; }
+    if (!SU.meals.length) { toast('Pick at least one meal to plan'); return; }
+    S.prefs = { store: SU.store, budget: SU.budget, people: SU.people, days: SU.days.slice(), meals: SU.meals.slice(),
+                chips: SU.chips.slice(), equip: SU.equip.slice(), diet: SU.diet, excludes: SU.excludes.slice() };
+    const plan = currentPlan();
+    let msg = 'Setup saved — applies to the next plan you generate';
+    if (plan) {
+      plan.budget = S.prefs.budget;
+      plan.overBudget = plan.consumedTotal > plan.budget;
+      if (plan.store !== S.prefs.store) {
+        repricePlan(plan, S.prefs.store);
+        msg = 'Setup saved — same meals this week, re-priced at ' + storeById(S.prefs.store).name;
+      }
+    }
+    SU = null; save(); toast(msg); goHome({ name: 'plan' });
+  };
+  document.getElementById('suReset').onclick = () => {
+    const list = 'Really reset RetroWhipp?\n\nThis deletes: your setup, ' + S.plans.length + ' saved week plan(s), ' + S.favorites.length + ' favorite(s), ' + S.customRecipes.length + ' of your recipes, ' + S.customIngredients.length + ' of your ingredients, pantry stock and insights settings.\n\nThere is no undo.';
+    if (!confirm(list)) return;
+    localStorage.removeItem(LS_KEY); S = freshState(); OB = null; stashPrefs = null; SU = null;
+    QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false };
+    save(); toast('App data reset'); goHome({ name: 'start' });
+  };
+}
+
+/* ---------- store comparison: same list, all five stores ---------- */
+function compareStores(plan) {
+  return STORES.map(st => {
+    const items = aggregateItems({ store: st.id, days: plan.days });
+    const basket = +items.reduce((t, i) => t + i.price, 0).toFixed(2);
+    /* "What the meals use" per store: each ingredient priced at that store's
+       per-unit pack price for exactly the quantity the recipes need. */
+    const consumed = +items.reduce((t, i) => t + (i.fromPantry ? 0 : i.qty * (i.packPrice / i.packQty)), 0).toFixed(2);
+    return { st, basket, consumed, current: st.id === plan.store };
+  }).sort((a, b) => a.basket - b.basket);
+}
+function viewCompare() {
+  const plan = S.plans.find(p => p.id === view.planId) || currentPlan();
+  if (!plan) { $app.innerHTML = `${backBtnHTML('Back')}<h1>Compare stores</h1><div class="empty">No plan yet — comparisons price a week's grocery list, so plan a week first.</div>`; wireBack(); return; }
+  const rows = compareStores(plan);
+  const cur = rows.find(r => r.current);
+  $app.innerHTML = `${backBtnHTML('Back')}
+    <div class="logo">RetroWhipp</div><h1>Compare stores</h1>
+    <p class="step">The SAME list — week of ${fmtRange(plan)}, ${plan.items.length} items — priced at all five stores. Nothing changes unless you tap Switch.</p>
+    <div class="card"><p class="muted" style="margin:2px 0">All figures ${PRICEBOOK.tier} · ${PRICEBOOK.source} · ${PRICEBOOK.date} — the same pricing model as your list. "Basket" is the packs you buy; "meals use" is the value of exactly what the recipes eat.</p></div>
+    ${rows.map((r, ix) => `<div class="card ${r.current ? 'curstore' : ''}"><div style="display:flex;justify-content:space-between;align-items:center">
+      <b>${r.st.icon} ${r.st.name}</b><span>${r.current ? '<span class="tag green">YOUR STORE NOW</span>' : (ix === 0 ? '<span class="tag green">CHEAPEST BASKET</span>' : '')}</span></div>
+      <div class="check"><span>Basket total (packs you buy)</span><b>${money(r.basket)}</b></div>
+      <div class="check"><span>What the meals actually use</span><b>${money(r.consumed)}</b></div>
+      ${r.st.bulk ? '<div class="check"><span>Bulk packs — leftovers stock your pantry</span><b>' + money(Math.max(0, r.basket - r.consumed)) + ' carryover</b></div>' : ''}
+      ${r.current ? '<p class="muted" style="margin:4px 0 0">This is the store your list is priced at now.</p>'
+        : `<div class="check"><span>vs your store now</span><b>${r.basket <= cur.basket ? '−' + money(cur.basket - r.basket) + ' less' : '+' + money(r.basket - cur.basket) + ' more'}</b></div>
+           <button class="btn small" data-switch="${r.st.id}">Switch to ${r.st.name}</button>`}
+      </div>`).join('')}`;
+  wireBack();
+  $app.querySelectorAll('[data-switch]').forEach(b => b.onclick = () => {
+    const id = b.dataset.switch;
+    if (S.prefs) S.prefs.store = id;
+    repricePlan(plan, id); save();
+    toast('Switched to ' + storeById(id).name + ' — same meals, list re-priced');
+    goHome({ name: 'grocery', planId: plan.id });
+  });
+}
+
 /* ---------- week plan ---------- */
 function planHeaderHTML(plan) {
   const pct = Math.min(100, Math.round(plan.consumedTotal / plan.budget * 100));
@@ -430,12 +720,15 @@ function viewPlan() {
     <button class="btn" id="toList">🛒 Grocery list — ${plan.items.length} items · ${money(plan.basketTotal)}</button>
     <div class="bar"><button class="btn ghost" id="regen">↻ Regenerate week</button><button class="btn ghost" id="ahead">Plan next week</button></div>
     <p class="muted" style="text-align:center">Tap a meal for its recipe — or swap just that slot</p>
-    <button class="btn ghost" id="redoPrefs">⚙ Start over (change store, budget, tastes)</button>`;
+    <div class="bar"><button class="btn ghost" id="toQuick">🔍 Just find recipes</button><button class="btn ghost" id="toSetup">⚙ My setup</button></div>
+    <button class="btn ghost" id="toCompare">⇄ Compare stores for this list</button>`;
   $app.querySelectorAll('[data-meal]').forEach(el => el.onclick = () => go({ name: 'recipe', planId: plan.id, dayIdx: +el.dataset.meal }));
   document.getElementById('toList').onclick = () => go({ name: 'grocery', planId: plan.id });
   document.getElementById('regen').onclick = () => viewGenerating(plan.weekStart);
   document.getElementById('ahead').onclick = () => viewGenerating(nextMonday.toISOString().slice(0, 10));
-  document.getElementById('redoPrefs').onclick = () => { if (confirm('Start over? Your plan history and favorites are kept.')) { stashPrefs = S.prefs; S.prefs = null; OB = null; save(); goHome({ name: 'boot' }); } };
+  document.getElementById('toQuick').onclick = () => go({ name: 'quick' });
+  document.getElementById('toSetup').onclick = () => { SU = null; go({ name: 'setup' }); };
+  document.getElementById('toCompare').onclick = () => go({ name: 'compare', planId: plan.id });
 }
 
 /* ---------- recipe detail ---------- */
@@ -476,7 +769,7 @@ function viewSwap() {
     ${cands.length ? cands.map((c, i) => `<div class="meal" data-swap="${i}"><img class="thumb" src="${esc(c.r.img)}" alt="${esc(c.r.name)}">
       <div><b>${esc(c.r.name)}</b><span>${c.r.time} min · ${c.r.kcal} kcal</span></div>
       <div class="pp"><b>${money(c.r.cps)}</b><span>per person</span>${c.fits ? '' : '<br><span class="tag">over budget</span>'}</div></div>`).join('')
-    : '<div class="empty">No alternatives survive your filters for this day. Loosen a dislike or add kitchen equipment in Start Over.</div>'}`;
+    : '<div class="empty">No alternatives survive your filters for this day. Loosen a dislike or add kitchen equipment in My setup (Plan tab).</div>'}`;
   wireBack();
   $app.querySelectorAll('[data-swap]').forEach(el => el.onclick = () => {
     const c = cands[+el.dataset.swap];
@@ -504,8 +797,10 @@ function viewGrocery() {
         <label style="display:flex;gap:9px;align-items:center;flex:1"><input type="checkbox" data-item="${ix}" ${it.checked ? 'checked' : ''}>
         <span class="${it.checked ? 'done' : ''}">${esc(it.name)} — need ${fmtQty(it.qty)} ${esc(it.unit)}${it.fromPantry ? ' · <span class="tag green">FROM PANTRY $0</span>' : ` · buy ${it.packs} × ${esc(it.packLabel)}`}</span></label>
         <b>${it.fromPantry ? '$0.00' : money(it.price)}</b></div>`; }).join('')}</div>`).join('')}
-    ${plan.store === 'walmart' ? `<a class="btn" style="text-decoration:none" href="https://www.walmart.com/grocery" target="_blank" rel="noopener">Send to Walmart cart ↗</a><p class="muted" style="text-align:center">Opens Walmart Grocery — add the ticked items there to check out.</p>` : ''}`;
+    ${plan.store === 'walmart' ? `<a class="btn" style="text-decoration:none" href="https://www.walmart.com/grocery" target="_blank" rel="noopener">Send to Walmart cart ↗</a><p class="muted" style="text-align:center">Opens Walmart Grocery — add the ticked items there to check out.</p>` : ''}
+    <button class="btn ghost" id="cmpBtn">⇄ Compare stores — this same list at all 5 stores</button>`;
   wireBack();
+  document.getElementById('cmpBtn').onclick = () => go({ name: 'compare', planId: plan.id });
   $app.querySelectorAll('[data-item]').forEach(cb => cb.onchange = () => { plan.items[+cb.dataset.item].checked = cb.checked; save(); viewGrocery(); });
 }
 
@@ -632,7 +927,7 @@ function viewLibrary() {
     <p class="muted">Your own ingredients, with your prices — they show up in the recipe creator and on grocery lists.</p>
     ${S.customIngredients.length ? S.customIngredients.map(ci => `<div class="check"><span>${esc(ci.n)} <span class="muted">· ${esc(ci.pl)} · ${esc(AISLES[ci.a] || ci.a)}</span></span><span><b>${money(ci.pp)}</b> <button class="chip" data-deling="${ci.id}">🗑</button></span></div>`).join('') : '<div class="empty">No ingredients of your own yet.</div>'}
     <button class="btn" id="toAddIng">Add an ingredient</button>
-    <button class="btn ghost" id="wipe">Erase all my data</button>`;
+    <button class="btn ghost" id="toSetup2">⚙ My setup — store, budget, tastes (reset lives there)</button>`;
   wireBack();
   $app.querySelectorAll('[data-fav]').forEach(el => el.onclick = () => {
     const plan = currentPlan(); if (!plan) { toast('Plan a week first, then slot favorites in'); return; }
@@ -663,7 +958,7 @@ function viewLibrary() {
   document.getElementById('toCreate').onclick = () => { CR = defaultCR(); go({ name: 'create' }); };
   document.getElementById('toOnline').onclick = () => go({ name: 'online' });
   document.getElementById('toAddIng').onclick = () => go({ name: 'addingredient' });
-  document.getElementById('wipe').onclick = () => { if (confirm('Erase everything — preferences, history, favorites, pantry, your recipes and ingredients?')) { localStorage.removeItem(LS_KEY); S = freshState(); OB = null; stashPrefs = null; save(); goHome({ name: 'boot' }); } };
+  document.getElementById('toSetup2').onclick = () => { SU = null; go({ name: 'setup' }); };
 }
 function viewFavPick() {
   const plan = currentPlan(); const r = recipeById(view.recipeId); if (!plan || !r) return;
@@ -673,7 +968,7 @@ function viewFavPick() {
   $app.innerHTML = `${backBtnHTML('Back')}
     <h1>Slot ${esc(r.name)} into this week</h1><p class="step">${multi ? `Pick the ${mealLabel(mt).toLowerCase()} it replaces (week of ${fmtRange(plan)}).` : `Pick the day it replaces (week of ${fmtRange(plan)}).`}</p>
     ${slots.length ? slots.map(({ d, i }) => `<div class="meal" data-day="${i}"><img class="thumb" src="${esc(recipeById(d.recipeId).img)}" alt=""><div><b>${d.day}${multi ? ' ' + mealLabel(mt) : ''} — now: ${esc(recipeById(d.recipeId).name)}</b><span>tap to replace with ${esc(r.name)}</span></div></div>`).join('')
-    : `<div class="empty">This week has no ${mealLabel(mt)} slots — turn ${mealLabel(mt)} on under "Meals to plan" in Start Over, and ${esc(r.name)} can slot in.</div>`}`;
+    : `<div class="empty">This week has no ${mealLabel(mt)} slots — turn ${mealLabel(mt)} on under "Meals to plan" in My setup (Plan tab), and ${esc(r.name)} can slot in.</div>`}`;
   wireBack();
   $app.querySelectorAll('[data-day]').forEach(el => el.onclick = () => {
     plan.days[+el.dataset.day].recipeId = r.id;

@@ -75,3 +75,7 @@ select.daypick{width:auto;display:inline-block;margin:0}
 .ingrow{background:var(--card);border-radius:12px;padding:10px;margin:8px 0}
 .ingrow select,.ingrow input{margin:2px 0}
 .newing{border-top:1px dashed var(--line);margin-top:8px;padding-top:4px}
+.pathcard{padding:20px 14px;font-size:17px}
+.card.danger{border:1px solid #8a3a28;background:#2a1712}
+.btn.dangerbtn{background:#e0654f;color:#fff}
+.card.curstore{outline:2px solid var(--acc)}
