@@ -12,7 +12,13 @@ const STORES = [
   { id: 'costco',     name: 'Costco',      sub: 'Bulk mode',      mult: 1.00, icon: '📦', bulk: true },
   { id: 'target',     name: 'Target',      sub: 'El Paso',        mult: 1.02, icon: '🎯' },
 ];
-const storeById = id => STORES.find(s => s.id === id) || STORES[0];
+/* Custom stores (added by the user in the app — a dad's Smith's, a friend's
+   H-E-B) live in state; app.js points CUSTOM_STORES at S.customStores.
+   A store is just a name + a price multiplier + an optional bulk flag —
+   aisles, packs and lists are already store-agnostic. */
+let CUSTOM_STORES = [];
+const allStores = () => STORES.concat(CUSTOM_STORES);
+const storeById = id => allStores().find(s => s.id === id) || STORES[0];
 
 const AISLES = {
   meat:    'Meat & Seafood',

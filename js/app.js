@@ -1,9 +1,9 @@
-/* RetroWhipp — meal planner. Whipp-style flow, Rick's 5 stores.
+/* RetroWhipp — meal planner. Whipp-style flow, Rick's stores + your own.
    Static app, all state in localStorage. No accounts, no tracking. */
 'use strict';
 
 /* ---------- state ---------- */
-const APP_VERSION = 'v7';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
+const APP_VERSION = 'v8';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -19,6 +19,7 @@ function freshState() {
     customRecipes: [],         // user-created recipes (same shape as RECIPES)
     customIngredients: [],     // user-added ingredients {id,n,q,u,a,pq,pp,pl,cat}
     customOptions: { priorities: [], equipment: [], diets: [] },   // user's own chips: priorities/equipment are names, diets are {id,name,avoids[]}
+    customStores: [],          // user's own stores {id,name,mult,bulk,icon,custom} (v8)
     pantry: {},                // Costco carryover: ingredient name -> {qty, unit, value}
     insightsCfg: { window: 'month', stores: ['walmart','albertsons','wholefoods','costco','target'],
                    cards: { spend:true, trend:true, budget:true, bought:true, cooked:true, category:true, bystore:true, pantry:true },
@@ -32,9 +33,11 @@ if (!Array.isArray(S.customOptions.priorities)) S.customOptions.priorities = [];
 if (!Array.isArray(S.customOptions.equipment)) S.customOptions.equipment = [];
 if (!Array.isArray(S.customOptions.diets)) S.customOptions.diets = [];
 if (!Array.isArray(S.customRecipes)) S.customRecipes = [];
+if (!Array.isArray(S.customStores)) S.customStores = [];   // your own stores (v8)
+CUSTOM_STORES = S.customStores;   // data.js storeById()/allStores() read through this
 if (S.prefs && !Array.isArray(S.prefs.meals)) S.prefs.meals = ['dinner'];   // meal levels (2026-12-27): old prefs planned dinner only
 S.plans.forEach(p => (p.days || []).forEach(d => { if (!d.meal) d.meal = 'dinner'; }));   // old plan entries were all dinners
-function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
+function save() { CUSTOM_STORES = (S && S.customStores) || []; try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
 
 /* The harvested library (data/library.json — TheMealDB + TheCocktailDB +
    Forkify, converted at build time) loads async from the app's own origin
@@ -64,12 +67,69 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp
 function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), 2200); }
 
 /* ---------- pricing ---------- */
-/* Pack price at a store. Costco = bulk: pack holds 3x, costs 2.2x the base pack
-   (cheaper per unit, bigger outlay — the honest Costco math). */
+/* Pack price at a store. Bulk stores (Costco, or your own warehouse store):
+   pack holds 3x, costs 2.2x the base pack, times the store's price level
+   (Costco's level is 1.00, so its prices are exactly as they always were).
+   Cheaper per unit, bigger outlay — the honest bulk math. */
 function priceFor(ing, storeId) {
   const st = storeById(storeId);
-  if (st.bulk) return { packQty: ing.pq * 3, packPrice: +(ing.pp * 2.2).toFixed(2), packLabel: ing.pl + ' · bulk ×3' };
+  if (st.bulk) return { packQty: ing.pq * 3, packPrice: +(ing.pp * 2.2 * st.mult).toFixed(2), packLabel: ing.pl + ' · bulk ×3' };
   return { packQty: ing.pq, packPrice: +(ing.pp * st.mult).toFixed(2), packLabel: ing.pl };
+}
+
+/* ---------- your own stores (v8) ---------- */
+/* A store is a name + a price level (a multiplier vs the Walmart base book)
+   + an optional warehouse flag. That is ALL the config there is — aisles,
+   pack math, pantry and lists already work for any store, which is what
+   makes the app usable outside El Paso (a dad's Smith's, a friend's H-E-B)
+   with no account and nothing to sync: data is per-device localStorage. */
+const BUILTIN_STORE_IDS = new Set(STORES.map(s => s.id));
+const PRICE_LEVELS = [
+  ['cheaper',    'Cheaper than Walmart',        0.95],
+  ['walmart',    'About like Walmart',          1.00],
+  ['target',     'A bit more — like Target',    1.02],
+  ['albertsons', 'More — like Albertsons',      1.08],
+  ['wholefoods', 'Premium — like Whole Foods',  1.25],
+];
+function relPriceLabel(mult) {
+  const pct = Math.round((mult - 1) * 100);
+  if (pct === 0) return '≈ same as Walmart prices';
+  return pct < 0 ? `≈ ${-pct}% less than Walmart prices` : `≈ ${pct}% more than Walmart prices`;
+}
+function storeSub(s) {
+  if (!s.custom) return s.sub;
+  const pct = Math.round((s.mult - 1) * 100);
+  const rel = pct === 0 ? '≈ Walmart prices' : (pct < 0 ? `≈ ${-pct}% cheaper than Walmart` : `≈ ${pct}% more than Walmart`);
+  return (s.bulk ? 'Bulk mode · ' : 'Your store · ') + rel;
+}
+/* Store picker rows, shared by onboarding step 1 and My setup. `p` is the
+   data-attribute prefix ('ob' | 'su'); your own stores carry a × to delete
+   them (built-ins can never be deleted). Ends with the Add-a-store button. */
+function storeListHTML(selId, p) {
+  return allStores().map(s => `<div class="storerow"><button class="store ${selId === s.id ? 'sel' : ''}" data-${p}store="${s.id}">${s.icon} ${esc(s.name)} <small>${esc(storeSub(s))}</small></button>${s.custom ? `<button class="storedel" data-${p}delstore="${s.id}" title="Delete ${esc(s.name)}">×</button>` : ''}</div>`).join('')
+    + `<button class="btn small ghost" id="${p}AddStore" type="button">＋ Add a store</button>`;
+}
+function wireStoreList(sel, p, rerender, from) {
+  $app.querySelectorAll('[data-' + p + 'store]').forEach(b => b.onclick = () => { sel.store = b.dataset[p + 'store']; rerender(); });
+  $app.querySelectorAll('[data-' + p + 'delstore]').forEach(b => b.onclick = () => deleteCustomStore(b.dataset[p + 'delstore'], rerender));
+  document.getElementById(p + 'AddStore').onclick = () => { AS = { from, name: '', level: 'walmart', exact: 0, bulk: false }; go({ name: 'addstore' }); };
+}
+function deleteCustomStore(id, after) {
+  const st = (S.customStores || []).find(x => x.id === id); if (!st) return;
+  if (!confirm('Delete your store "' + st.name + '"?')) return;
+  S.customStores = S.customStores.filter(x => x.id !== id);
+  if (S.insightsCfg) S.insightsCfg.stores = (S.insightsCfg.stores || []).filter(x => x !== id);
+  let fellBack = false;
+  if (OB && OB.store === id) OB.store = 'walmart';
+  if (SU && SU.store === id) SU.store = 'walmart';
+  if (S.prefs && S.prefs.store === id) {
+    S.prefs.store = 'walmart'; fellBack = true;
+    const plan = currentPlan();
+    if (plan && plan.store === id) repricePlan(plan, 'walmart');
+  }
+  save();
+  toast(fellBack ? st.name + ' deleted — switched back to Walmart' : st.name + ' deleted');
+  if (after) after();
 }
 
 /* ---------- solver ---------- */
@@ -322,7 +382,7 @@ function go(v) {
 function goHome(v) { histStack = []; view = v; render(); window.scrollTo(0, 0); }  // tab roots / completed flows
 const BACK_FALLBACK = { recipe: 'plan', swap: 'plan', grocery: 'plan', insights: 'plan', library: 'plan',
                         favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library',
-                        online: 'library', onlinepreview: 'online', quickrecipe: 'quick', setup: 'plan', compare: 'grocery' };
+                        online: 'library', onlinepreview: 'online', quickrecipe: 'quick', setup: 'plan', compare: 'grocery', addstore: 'setup' };
 function goBack() {
   const prev = histStack.pop();
   if (prev) { view = prev; render(); window.scrollTo(0, 0); return; }
@@ -336,13 +396,14 @@ function wireBack() { const b = document.getElementById('backBtn'); if (b) b.onc
 function render() {
   const hasPrefs = !!S.prefs;
   $tabs.style.display = hasPrefs ? 'flex' : 'none';
-  const tabFor = { recipe: 'plan', swap: 'plan', quick: 'plan', quickrecipe: 'plan', setup: 'plan', compare: 'grocery', favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library', online: 'library', onlinepreview: 'library' }[view.name] || view.name;
+  const tabFor = { recipe: 'plan', swap: 'plan', quick: 'plan', quickrecipe: 'plan', setup: 'plan', addstore: 'plan', compare: 'grocery', favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library', online: 'library', onlinepreview: 'library' }[view.name] || view.name;
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === tabFor));
   if (!hasPrefs) {
     /* No setup yet: the start screen offers both paths, and Quick mode works
        with zero onboarding — it never writes prefs. */
     switch (view.name) {
       case 'onboarding': return viewOnboarding();
+      case 'addstore': return viewAddStore();
       case 'quick': return viewQuick();
       case 'quickrecipe': return viewQuickRecipe();
       default: return viewStart();
@@ -354,6 +415,7 @@ function render() {
     case 'swap': return viewSwap();
     case 'grocery': return viewGrocery();
     case 'compare': return viewCompare();
+    case 'addstore': return viewAddStore();
     case 'setup': return viewSetup();
     case 'quick': return viewQuick();
     case 'quickrecipe': return viewQuickRecipe();
@@ -466,12 +528,12 @@ function viewOnboarding() {
                   chips: ['quick','highprotein'], equip: ['stove','oven'], diet: 'everything', excludes: [] };
   if (OB.step === 1) {
     $app.innerHTML = `<div class="logo">RetroWhipp</div><h1>Where do you shop?</h1>
-      <p class="step">Step 1 of 3 — pick one store. Only your five, nothing else.</p>
-      ${STORES.map(s => `<button class="store ${OB.store === s.id ? 'sel' : ''}" data-store="${s.id}">${s.icon} ${s.name} <small>${s.sub}</small></button>`).join('')}
+      <p class="step">Step 1 of 3 — pick your store, or add your own below. Somewhere else entirely? Add the store you actually shop at.</p>
+      ${storeListHTML(OB.store, 'ob')}
       <p class="muted">Switch stores any week — your tastes, diet and dislikes carry over.</p>
       <button class="btn" id="obNext">Continue</button>
       ${stashPrefs ? `<button class="btn ghost" id="obBackPlan">‹ Back to my plan</button>` : ''}`;
-    $app.querySelectorAll('[data-store]').forEach(b => b.onclick = () => { OB.store = b.dataset.store; viewOnboarding(); });
+    wireStoreList(OB, 'ob', viewOnboarding, 'ob');
     document.getElementById('obNext').onclick = () => { OB.step = 2; viewOnboarding(); window.scrollTo(0,0); };
     const bp = document.getElementById('obBackPlan');
     if (bp) bp.onclick = () => { S.prefs = stashPrefs; stashPrefs = null; OB = null; save(); goHome({ name: 'plan' }); };
@@ -709,6 +771,54 @@ function repricePlan(plan, storeId) {
   plan.carryover = storeById(storeId).bulk ? +Math.max(0, plan.basketTotal - plan.consumedTotal).toFixed(2) : 0;
 }
 
+/* ---------- add a store (v8) ---------- */
+/* Deliberately few fields: a name, a price level picked by comparison to
+   stores people know (or an exact %), and one warehouse toggle. On save the
+   store is selected in whichever picker launched the flow (onboarding or
+   My setup) and Back returns there. */
+let AS = null;
+function viewAddStore() {
+  if (!AS) AS = { from: 'su', name: '', level: 'walmart', exact: 0, bulk: false };
+  const lvl = PRICE_LEVELS.find(([id]) => id === AS.level);
+  const mult = AS.level === 'exact' ? +(1 + AS.exact / 100).toFixed(2) : (lvl ? lvl[2] : 1);
+  $app.innerHTML = `${backBtnHTML('Back')}
+    <div class="logo">RetroWhipp</div><h1>Add a store</h1>
+    <p class="step">For a store RetroWhipp doesn't know — your dad's Smith's, a friend's H-E-B, your local WinCo. A store here is just a name, a price level, and whether it's a warehouse club. Everything else (aisles, packs, lists) already works for any store.</p>
+    <label class="flabel">Store name</label>
+    <input type="text" id="asName" placeholder="e.g. Smith's, H-E-B, WinCo" value="${esc(AS.name)}">
+    <label class="flabel">Price level — compared to Walmart</label>
+    <div>${PRICE_LEVELS.map(([id, label]) => `<button class="chip ${AS.level === id ? 'on' : ''}" data-aslevel="${id}" type="button">${label}</button>`).join('')}<button class="chip ${AS.level === 'exact' ? 'on' : ''}" data-aslevel="exact" type="button">Exact % — I know my store</button></div>
+    ${AS.level === 'exact' ? `<div class="card"><div class="muted">Price vs Walmart · <b id="asExactVal">${AS.exact > 0 ? '+' : ''}${AS.exact}%</b></div>
+    <input type="range" id="asExact" min="-20" max="40" step="1" value="${AS.exact}">
+    <div class="muted">−20% (much cheaper) to +40% (much pricier)</div></div>` : ''}
+    <p class="muted" id="asRel">Your prices at this store: <b>${relPriceLabel(mult)}</b></p>
+    <label class="flabel">Warehouse / bulk store?</label>
+    <div><button class="chip ${AS.bulk ? 'on' : ''}" id="asBulk" type="button">${AS.bulk ? '✓ ' : ''}Bulk store — like Costco: big packs, pantry carryover</button></div>
+    <p class="muted">Prices stay estimates from the built-in price book, scaled by the level you pick — RetroWhipp has no live prices for any store.</p>
+    <button class="btn" id="asSave">Save store</button>
+    <p class="muted" id="asMsg"></p>`;
+  wireBack();
+  const snap = () => { const el = document.getElementById('asName'); if (el) AS.name = el.value; };
+  $app.querySelectorAll('[data-aslevel]').forEach(b => b.onclick = () => { snap(); AS.level = b.dataset.aslevel; viewAddStore(); });
+  const ex = document.getElementById('asExact');
+  if (ex) ex.oninput = e => { AS.exact = +e.target.value; document.getElementById('asExactVal').textContent = (AS.exact > 0 ? '+' : '') + AS.exact + '%'; document.getElementById('asRel').innerHTML = 'Your prices at this store: <b>' + relPriceLabel(+(1 + AS.exact / 100).toFixed(2)) + '</b>'; };
+  document.getElementById('asBulk').onclick = () => { snap(); AS.bulk = !AS.bulk; viewAddStore(); };
+  document.getElementById('asSave').onclick = () => {
+    snap();
+    const name = AS.name.trim();
+    const msg = document.getElementById('asMsg');
+    if (!name) { msg.textContent = 'Give the store a name.'; return; }
+    if (allStores().some(s => s.name.toLowerCase() === name.toLowerCase())) { msg.textContent = '"' + name + '" is already in the store list.'; return; }
+    const st = { id: 'cs' + Date.now().toString(36), name, mult, bulk: !!AS.bulk, icon: '🏪', custom: true };
+    S.customStores.push(st);
+    if (!S.insightsCfg.stores.includes(st.id)) S.insightsCfg.stores.push(st.id);   // insights include it from day one
+    if (AS.from === 'ob' && OB) OB.store = st.id;
+    if (AS.from === 'su' && SU) SU.store = st.id;
+    save(); toast('Added ' + name + ' — ' + relPriceLabel(mult));
+    AS = null; goBack();
+  };
+}
+
 /* ---------- my setup: everything editable, nothing locked in ---------- */
 let SU = null;
 function viewSetup() {
@@ -719,7 +829,7 @@ function viewSetup() {
     <div class="logo">RetroWhipp</div><h1>My setup</h1>
     <p class="step">Change anything, any time. Saving never erases your favorites, your recipes, your ingredients, past weeks or insights — new settings apply to the next plan, and a store change re-prices this week's list in place (same meals).</p>
     <div class="card"><div class="secttl">Store</div>
-    ${STORES.map(s => `<button class="store ${SU.store === s.id ? 'sel' : ''}" data-sustore="${s.id}">${s.icon} ${s.name} <small>${s.sub}</small></button>`).join('')}</div>
+    ${storeListHTML(SU.store, 'su')}</div>
     <div class="card"><div class="muted">Weekly budget</div>
     <div class="big" id="suBudgetVal">$${SU.budget}</div>
     <input type="range" id="suBudget" min="25" max="250" step="5" value="${SU.budget}">
@@ -740,11 +850,12 @@ function viewSetup() {
     · ${S.customRecipes.length} recipe(s) you created or saved online<br>
     · ${S.customIngredients.length} ingredient(s) you added<br>
     · ${S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length} of your own priorities / kitchen items / diets<br>
+    · ${S.customStores.length} store(s) you added<br>
     · pantry stock (${Object.keys(S.pantry).length} item(s)) and your insights settings</p>
     <button class="btn dangerbtn" id="suReset">Reset app data</button></div>
     <p class="muted" style="text-align:center">RetroWhipp ${APP_VERSION}</p>`;
   const bb = document.getElementById('backBtn'); if (bb) bb.onclick = () => { SU = null; goBack(); };
-  $app.querySelectorAll('[data-sustore]').forEach(b => b.onclick = () => { SU.store = b.dataset.sustore; viewSetup(); });
+  wireStoreList(SU, 'su', viewSetup, 'su');
   document.getElementById('suBudget').oninput = e => { SU.budget = +e.target.value; document.getElementById('suBudgetVal').textContent = '$' + SU.budget; };
   $app.querySelectorAll('[data-supeople]').forEach(b => b.onclick = () => { SU.people = +b.dataset.supeople; viewSetup(); });
   $app.querySelectorAll('[data-suday]').forEach(b => b.onclick = () => { const d = b.dataset.suday; SU.days = SU.days.includes(d) ? SU.days.filter(x => x !== d) : DAYS.filter(x => SU.days.includes(x) || x === d); viewSetup(); });
@@ -768,7 +879,7 @@ function viewSetup() {
     SU = null; save(); toast(msg); goHome({ name: 'plan' });
   };
   document.getElementById('suReset').onclick = () => {
-    const list = 'Really reset RetroWhipp?\n\nThis deletes: your setup, ' + S.plans.length + ' saved week plan(s), ' + S.favorites.length + ' favorite(s), ' + S.customRecipes.length + ' of your recipes, ' + S.customIngredients.length + ' of your ingredients, ' + (S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length) + ' of your own priorities/kitchen items/diets, pantry stock and insights settings.\n\nThere is no undo.';
+    const list = 'Really reset RetroWhipp?\n\nThis deletes: your setup, ' + S.plans.length + ' saved week plan(s), ' + S.favorites.length + ' favorite(s), ' + S.customRecipes.length + ' of your recipes, ' + S.customIngredients.length + ' of your ingredients, ' + (S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length) + ' of your own priorities/kitchen items/diets, ' + S.customStores.length + ' of your stores, pantry stock and insights settings.\n\nThere is no undo.';
     if (!confirm(list)) return;
     localStorage.removeItem(LS_KEY); S = freshState(); OB = null; stashPrefs = null; SU = null;
     QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false };
@@ -776,9 +887,9 @@ function viewSetup() {
   };
 }
 
-/* ---------- store comparison: same list, all five stores ---------- */
+/* ---------- store comparison: same list, every store ---------- */
 function compareStores(plan) {
-  return STORES.map(st => {
+  return allStores().map(st => {
     const items = aggregateItems({ store: st.id, days: plan.days });
     const basket = +items.reduce((t, i) => t + i.price, 0).toFixed(2);
     /* "What the meals use" per store: each ingredient priced at that store's
@@ -794,7 +905,7 @@ function viewCompare() {
   const cur = rows.find(r => r.current);
   $app.innerHTML = `${backBtnHTML('Back')}
     <div class="logo">RetroWhipp</div><h1>Compare stores</h1>
-    <p class="step">The SAME list — week of ${fmtRange(plan)}, ${plan.items.length} items — priced at all five stores. Nothing changes unless you tap Switch.</p>
+    <p class="step">The SAME list — week of ${fmtRange(plan)}, ${plan.items.length} items — priced at every store on your list (${rows.length}). Nothing changes unless you tap Switch.</p>
     <div class="card"><p class="muted" style="margin:2px 0">All figures ${PRICEBOOK.tier} · ${PRICEBOOK.source} · ${PRICEBOOK.date} — the same pricing model as your list. "Basket" is the packs you buy; "meals use" is the value of exactly what the recipes eat.</p></div>
     ${rows.map((r, ix) => `<div class="card ${r.current ? 'curstore' : ''}"><div style="display:flex;justify-content:space-between;align-items:center">
       <b>${r.st.icon} ${r.st.name}</b><span>${r.current ? '<span class="tag green">YOUR STORE NOW</span>' : (ix === 0 ? '<span class="tag green">CHEAPEST BASKET</span>' : '')}</span></div>
@@ -828,11 +939,11 @@ function planHeaderHTML(plan) {
     <div class="progress"><i class="${plan.overBudget ? 'over' : ''}" style="width:${pct}%"></i></div>
     <div class="muted">${pct}% of budget · ${whatTxt} · avg ${avgK} kcal${multiMeal ? '/meal' : ''}${plan.overBudget ? ' · <span style="color:#e0654f">over budget — nothing in the library fit the cap with these filters</span>' : ''}</div></div>`;
   if (storeById(plan.store).bulk) {
-    h += `<div class="card"><div class="secttl">Costco math — both numbers, honestly</div>
+    h += `<div class="card"><div class="secttl">${esc(storeById(plan.store).name)} math — both numbers, honestly</div>
       <div class="check"><span>Basket total at the register (bulk packs)</span><b>${money(plan.basketTotal)}</b></div>
       <div class="check"><span>What this week actually eats</span><b style="color:var(--acc)">${money(plan.consumedTotal)}</b></div>
       <div class="check"><span>Pantry carryover to later weeks</span><b>${money(plan.carryover)}</b></div>
-      <p class="muted">Carryover items are priced $0 on future Costco lists while your pantry stock lasts.</p></div>`;
+      <p class="muted">Carryover items are priced $0 on future lists at this store while your pantry stock lasts.</p></div>`;
   }
   return h;
 }
@@ -943,7 +1054,7 @@ function viewGrocery() {
         <span class="${it.checked ? 'done' : ''}">${esc(it.name)} — need ${fmtQty(it.qty)} ${esc(it.unit)}${it.fromPantry ? ' · <span class="tag green">FROM PANTRY $0</span>' : ` · buy ${it.packs} × ${esc(it.packLabel)}`}</span></label>
         <b>${it.fromPantry ? '$0.00' : money(it.price)}</b></div>`; }).join('')}</div>`).join('')}
     ${plan.store === 'walmart' ? `<a class="btn" style="text-decoration:none" href="https://www.walmart.com/grocery" target="_blank" rel="noopener">Send to Walmart cart ↗</a><p class="muted" style="text-align:center">Opens Walmart Grocery — add the ticked items there to check out.</p>` : ''}
-    <button class="btn ghost" id="cmpBtn">⇄ Compare stores — this same list at all 5 stores</button>`;
+    <button class="btn ghost" id="cmpBtn">⇄ Compare stores — this same list at every store</button>`;
   wireBack();
   document.getElementById('cmpBtn').onclick = () => go({ name: 'compare', planId: plan.id });
   $app.querySelectorAll('[data-item]').forEach(cb => cb.onchange = () => { plan.items[+cb.dataset.item].checked = cb.checked; save(); viewGrocery(); });
@@ -993,7 +1104,7 @@ function viewInsights() {
     <label class="flabel">Time window</label>
     <div>${[['week','This week'],['month','This month'],['quarter','Last 3 months'],['all','All time']].map(([v, l]) => `<button class="chip ${cfg.window === v ? 'on' : ''}" data-win="${v}">${l}</button>`).join('')}</div>
     <label class="flabel">Stores included</label>
-    <div>${STORES.map(s => `<button class="chip ${cfg.stores.includes(s.id) ? 'on' : ''}" data-cfgstore="${s.id}">${s.name}</button>`).join('')}</div>
+    <div>${allStores().map(s => `<button class="chip ${cfg.stores.includes(s.id) ? 'on' : ''}" data-cfgstore="${s.id}">${esc(s.name)}</button>`).join('')}</div>
     <label class="flabel">"Bought" counts…</label>
     <div><button class="chip ${cfg.boughtMode === 'checked' ? 'on' : ''}" data-bmode="checked">Ticked-off items only</button><button class="chip ${cfg.boughtMode === 'all' ? 'on' : ''}" data-bmode="all">The full list</button></div>
     <label class="flabel">Cards shown</label>
@@ -1017,7 +1128,7 @@ function viewInsights() {
     ${C.cooked ? `<div class="card"><b>🍽️ Cooked most</b>${d.cooked.map(c => `<div class="check"><span>${esc(c.n)}</span><b>${c.c}×</b></div>`).join('')}</div>` : ''}
     ${C.category ? `<div class="card"><b>Where the money goes</b><p class="muted">${d.category.map(c => `${esc(c.a)} ${c.pct}%`).join(' · ') || 'No purchases counted yet.'}</p></div>` : ''}
     ${C.bystore ? `<div class="card"><b>By store</b><p class="muted">${Object.entries(d.byStore).map(([s, v]) => `${storeById(s).name} ${money(v)}`).join(' · ')}</p></div>` : ''}
-    ${C.pantry ? `<div class="card"><b>🧺 Pantry working for you</b><p class="muted">${money(d.pantryValue)} of Costco bulk is in the pantry right now, priced $0 on future lists until it runs out.${Object.keys(S.pantry).length ? '<br>' + Object.entries(S.pantry).map(([n, p]) => `${esc(n)}: ${fmtQty(p.qty)} ${esc(p.unit)} left`).join(' · ') : ''}</p></div>` : ''}
+    ${C.pantry ? `<div class="card"><b>🧺 Pantry working for you</b><p class="muted">${money(d.pantryValue)} of bulk-store shopping is in the pantry right now, priced $0 on future lists until it runs out.${Object.keys(S.pantry).length ? '<br>' + Object.entries(S.pantry).map(([n, p]) => `${esc(n)}: ${fmtQty(p.qty)} ${esc(p.unit)} left`).join(' · ') : ''}</p></div>` : ''}
     <button class="btn ghost" id="csvBtn">Export history (CSV)</button>`;
   wireBack(); wireCfg();
   document.getElementById('csvBtn').onclick = exportCSV;
