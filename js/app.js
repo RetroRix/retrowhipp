@@ -30,7 +30,20 @@ if (S.prefs && !Array.isArray(S.prefs.meals)) S.prefs.meals = ['dinner'];   // m
 S.plans.forEach(p => (p.days || []).forEach(d => { if (!d.meal) d.meal = 'dinner'; }));   // old plan entries were all dinners
 function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
 
-const allRecipes = () => RECIPES.concat(S.customRecipes);
+/* The harvested library (data/library.json — TheMealDB + TheCocktailDB +
+   Forkify, converted at build time) loads async from the app's own origin
+   and merges into the pool. Built-ins are always available; if the library
+   fetch fails the app still works on built-ins + yours. */
+let LIBRARY = [];
+let libLoaded = false;
+let libFailed = false;
+function loadLibrary() {
+  fetch('data/library.json?v=1')
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(arr => { LIBRARY = Array.isArray(arr) ? arr : []; libLoaded = true; if (S.prefs && view.name === 'library') render(); })
+    .catch(() => { libFailed = true; if (S.prefs && view.name === 'library') render(); });
+}
+const allRecipes = () => RECIPES.concat(LIBRARY, S.customRecipes);
 const recipeById = id => allRecipes().find(r => r.id === id);
 const mealOf = r => (r && r.mealType) || 'dinner';
 const planMeals = prefs => (prefs && Array.isArray(prefs.meals) && prefs.meals.length)
@@ -82,14 +95,21 @@ function eligibleRecipes(prefs, excludeIds, mealType) {
     return true;
   });
 }
-function scoreRecipe(r, prefs, picked) {
+/* Static part of the score: everything that does not depend on what has
+   already been picked. Used to pre-rank very large pools (the harvested
+   library runs to thousands) before the full dynamic scoring. */
+function staticScore(r, prefs) {
   let s = 0;
   (prefs.chips || []).forEach(c => { if (r.tags.includes(c)) s += 2; });
   if ((prefs.chips || []).includes('quick') && r.time <= 20) s += 1;
   if ((prefs.chips || []).includes('highprotein') && r.pro >= 40) s += 1;
   if ((prefs.chips || []).includes('lowcal') && r.kcal <= 540) s += 1;
-  const pickedIngs = new Set(); picked.forEach(p => p.ingredients.forEach(i => pickedIngs.add(i.n)));
-  r.ingredients.forEach(i => { if (pickedIngs.has(i.n)) s += 0.3; });   // shared ingredients
+  return s;
+}
+function scoreRecipe(r, prefs, picked, pickedIngs) {
+  let s = staticScore(r, prefs);
+  const pIngs = pickedIngs || (() => { const st = new Set(); picked.forEach(p => p.ingredients.forEach(i => st.add(i.n))); return st; })();
+  r.ingredients.forEach(i => { if (pIngs.has(i.n)) s += 0.3; });   // shared ingredients
   picked.forEach(p => { if (p.protein === r.protein) s -= 1; });        // variety
   const last = picked[picked.length - 1];
   if (last && last.protein === r.protein) s -= 2;                        // no back-to-back protein
@@ -100,38 +120,59 @@ function scoreRecipe(r, prefs, picked) {
    partition the slots, so per type it is the sum of the k cheapest recipes
    still available (k = that type's remaining slots). Used as the budget
    guard — a static pool minimum underestimates once cheap recipes are used
-   up, which is how a week could drift over budget. */
-function minCompletionCost(pools, picked, futureSlots, candidate) {
+   up, which is how a week could drift over budget.
+   poolsByCps: per-type pools pre-sorted by cps, so each check only walks
+   the cheapest few entries instead of re-sorting thousands of recipes. */
+function minCompletionCost(poolsByCps, pickedSet, futureSlots, candidate) {
   const byType = {};
   futureSlots.forEach(s => { byType[s.meal] = (byType[s.meal] || 0) + 1; });
   let total = 0;
   for (const type of Object.keys(byType)) {
     const k = byType[type];
-    const avail = pools[type].filter(r => !picked.includes(r) && r !== candidate).map(r => r.cps).sort((a, b) => a - b);
-    if (avail.length < k) return Infinity;
-    for (let i = 0; i < k; i++) total += avail[i];
+    let need = k, scanned = 0;
+    for (const r of poolsByCps[type]) {
+      if (!need) break;
+      scanned++;
+      if (r === candidate || pickedSet.has(r)) continue;
+      total += r.cps; need--;
+    }
+    if (need) return Infinity;
   }
   return total;
 }
 function solveWeek(prefs, weekStartISO) {
   /* One slot per (cooking day × enabled meal). Picks run slot by slot with a
-     single shared budget across breakfast, lunch and dinner. */
+     single shared budget across every meal level turned on. */
   const meals = planMeals(prefs);
   const slots = [];
   prefs.days.forEach(day => meals.forEach(meal => slots.push({ day, meal })));
   const pools = {};
-  meals.forEach(m => { pools[m] = eligibleRecipes(prefs, [], m); });
+  const poolsByCps = {};
+  meals.forEach(m => { pools[m] = eligibleRecipes(prefs, [], m); poolsByCps[m] = pools[m].slice().sort((a, b) => a.cps - b.cps); });
   const picked = [];   // recipes chosen so far (variety/shared-ingredient scoring)
+  const pickedSet = new Set();
   const picks = [];    // {day, meal, recipe}
   let spent = 0;
   for (let s = 0; s < slots.length; s++) {
     const slot = slots[s];
-    const avail = pools[slot.meal].filter(r => !picked.includes(r));
+    const avail = pools[slot.meal].filter(r => !pickedSet.has(r));
     if (!avail.length) continue;   // no recipe of this meal type survives the filters — slot stays empty
-    const sorted = avail.slice().sort((a, b) => scoreRecipe(b, prefs, picked) - scoreRecipe(a, prefs, picked));
-    let choice = sorted.find(r => spent + (r.cps + minCompletionCost(pools, picked, slots.slice(s + 1), r)) * prefs.people <= prefs.budget);
-    if (!choice) choice = sorted.slice().sort((a, b) => a.cps - b.cps)[0]; // nothing fits: cheapest, flagged later
-    picked.push(choice); picks.push({ day: slot.day, meal: slot.meal, recipe: choice }); spent += choice.cps * prefs.people;
+    /* With the harvested library a pool can hold thousands. Pre-rank by the
+       static score and fully score the top 200 plus a random 100 of the
+       rest — variety survives, planning stays fast. Small pools (built-ins
+       only) are scored in full, exactly as before. */
+    let cand = avail;
+    if (avail.length > 300) {
+      const ranked = avail.map(r => ({ r, s: staticScore(r, prefs) })).sort((a, b) => b.s - a.s);
+      cand = ranked.slice(0, 200).map(x => x.r);
+      const rest = ranked.slice(200);
+      for (let i = 0; i < 100 && rest.length; i++) cand.push(rest.splice(Math.floor(Math.random() * rest.length), 1)[0].r);
+    }
+    const pickedIngs = new Set(); picked.forEach(p => p.ingredients.forEach(i => pickedIngs.add(i.n)));
+    const sorted = cand.slice().sort((a, b) => scoreRecipe(b, prefs, picked, pickedIngs) - scoreRecipe(a, prefs, picked, pickedIngs));
+    let choice = sorted.find(r => spent + (r.cps + minCompletionCost(poolsByCps, pickedSet, slots.slice(s + 1), r)) * prefs.people <= prefs.budget);
+    if (!choice) choice = poolsByCps[slot.meal].find(r => !pickedSet.has(r)); // nothing fits: cheapest, flagged later
+    picked.push(choice); pickedSet.add(choice); picks.push({ day: slot.day, meal: slot.meal, recipe: choice }); spent += choice.cps * prefs.people;
   }
   return buildPlan(prefs, weekStartISO, picks);
 }
@@ -344,8 +385,10 @@ function planHeaderHTML(plan) {
   const pct = Math.min(100, Math.round(plan.consumedTotal / plan.budget * 100));
   const avgK = plan.days.length ? Math.round(plan.days.reduce((t, d) => t + (recipeById(d.recipeId) || { kcal: 0 }).kcal, 0) / plan.days.length) : 0;
   const nDays = new Set(plan.days.map(d => d.day)).size;
-  const multiMeal = new Set(plan.days.map(d => d.meal || 'dinner')).size > 1;
-  const whatTxt = multiMeal ? `${plan.days.length} meals over ${nDays} days` : `${plan.days.length} dinners`;
+  const planTypes = new Set(plan.days.map(d => d.meal || 'dinner'));
+  const multiMeal = planTypes.size > 1;
+  const PLURAL = { breakfast: 'breakfasts', lunch: 'lunches', dinner: 'dinners', dessert: 'desserts', drink: 'drinks' };
+  const whatTxt = multiMeal ? `${plan.days.length} meals over ${nDays} days` : `${plan.days.length} ${PLURAL[[...planTypes][0]] || 'dinners'}`;
   let h = `<div class="card"><div style="display:flex;justify-content:space-between"><b>${money(plan.consumedTotal)} of ${money(plan.budget)}</b><span class="muted">${storeById(plan.store).name}</span></div>
     <div class="progress"><i class="${plan.overBudget ? 'over' : ''}" style="width:${pct}%"></i></div>
     <div class="muted">${pct}% of budget · ${whatTxt} · avg ${avgK} kcal${multiMeal ? '/meal' : ''}${plan.overBudget ? ' · <span style="color:#e0654f">over budget — nothing in the library fit the cap with these filters</span>' : ''}</div></div>`;
@@ -407,7 +450,7 @@ function viewRecipe() {
     <button class="chip" id="srvMinus">−</button> <button class="chip" id="srvPlus">+</button></p>
     <img class="heroimg" src="${esc(r.img)}" alt="${esc(r.name)}">
     <div class="kv"><div><b>${r.kcal}</b><span>kcal</span></div><div><b>${r.pro}g</b><span>protein</span></div><div><b>${r.carbs}g</b><span>carbs</span></div><div><b>${r.fat}g</b><span>fat</span></div><div><b>${money(r.cps)}</b><span>per person</span></div></div>
-    ${r.est ? `<p class="muted">Online recipe — nutrition and cost are ${PRICEBOOK.tier} estimates worked out from its ingredients.${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : ''}</p>` : ''}
+    ${r.est ? `<p class="muted">${r.lib ? 'Library recipe' : 'Online recipe'} — nutrition &amp; cost estimated from its ingredients (${PRICEBOOK.tier}).${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : (r.sourceName ? ` Source: ${esc(r.sourceName)}.` : '')}</p>` : ''}
     <div class="card"><div class="secttl">Ingredients — what you need</div><ul class="ing">
     ${r.ingredients.map(i => `<li>${esc(i.n)} — ${fmtQty(i.q * day.servings)} ${esc(i.u)} <span class="muted">(${esc(priceFor(i, plan.store).packLabel)}, ${money(priceFor(i, plan.store).packPrice)} · ${PRICEBOOK.tier})</span></li>`).join('')}</ul>
     <p class="muted">Prices: ${PRICEBOOK.source}, ${PRICEBOOK.date} — ${PRICEBOOK.tier}. Pack price = the pack you actually buy.</p></div>
@@ -556,9 +599,22 @@ function exportCSV() {
 }
 
 /* ---------- library: favorites, history, import ---------- */
+function poolCountsHTML() {
+  const byType = {}; LIBRARY.forEach(r => { const t = mealOf(r); byType[t] = (byType[t] || 0) + 1; });
+  const total = RECIPES.length + LIBRARY.length + S.customRecipes.length;
+  const libLine = libLoaded ? `${LIBRARY.length} library` : (libFailed ? 'library unavailable offline — built-ins only' : 'library loading…');
+  return `<h3 class="sec">📚 Planner pool</h3>
+    <div class="card"><div class="check"><span><b>Planner pool: ${total} recipes</b></span></div>
+    <div class="check"><span>${RECIPES.length} built-in, fully priced</span><b>${RECIPES.length}</b></div>
+    <div class="check"><span>Library — free sources, nutrition &amp; cost estimated</span><b>${libLoaded ? LIBRARY.length : '…'}</b></div>
+    ${MEAL_ORDER.map(m => `<div class="check"><span style="padding-left:14px">· library ${mealLabel(m).toLowerCase()}</span><b>${libLoaded ? (byType[m] || 0) : '…'}</b></div>`).join('')}
+    <div class="check"><span>Yours — created + saved online</span><b>${S.customRecipes.length}</b></div>
+    <p class="muted">${total} recipes = ${RECIPES.length} built-in fully priced · ${libLine} · ${S.customRecipes.length} yours. Library recipes come from TheMealDB, TheCocktailDB and Forkify (all free); their photos load from the source sites.</p></div>`;
+}
 function viewLibrary() {
   const favs = S.favorites.map(recipeById).filter(Boolean);
   $app.innerHTML = `${backBtnHTML('Back')}<div class="logo">RetroWhipp</div><h1>Library</h1>
+    ${poolCountsHTML()}
     <h3 class="sec">♥ Favorites</h3>
     ${favs.length ? favs.map(r => `<div class="meal" data-fav="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}"><div><b>${esc(r.name)}</b><span>${r.time} min · ${r.kcal} kcal · ${mealLabel(mealOf(r))}</span></div><div class="pp"><b>${money(r.cps)}</b><span>per person</span></div></div>`).join('') : '<div class="empty">No favorites yet — tap ♡ on any recipe.</div>'}
     <h3 class="sec">📅 Past weeks</h3>
@@ -838,8 +894,11 @@ async function searchForkify(q) {
 }
 function guessMealType(name, category) {
   if (category === 'Breakfast') return 'breakfast';
+  if (category === 'Dessert') return 'dessert';
   const s = ((name || '') + ' ' + (category || '')).toLowerCase();
   if (/breakfast|pancake|omelette|omelet|porridge|french toast|waffle|benedict|shakshuka|granola/.test(s)) return 'breakfast';
+  if (/cake|cookie|brownie|cheesecake|tiramisu|pudding|ice cream|fudge|cupcake|sorbet|gelato|flan|mousse|panna cotta|baklava/.test(s)) return 'dessert';
+  if (/smoothie|lemonade|milkshake|cocktail|mojito|margarita|sangria|latte|frappe|iced tea/.test(s)) return 'drink';
   if (/salad|soup|gazpacho|sandwich|wrap|starter|chowder|bruschetta|side/.test(s)) return 'lunch';
   return 'dinner';
 }
@@ -975,12 +1034,14 @@ function catalogMatch(name) {
 function estimateNutrition(mealType, ings) {
   const base = { breakfast: { kcal: 430, pro: 16, carbs: 48, fat: 18, cps: 1.90, time: 20 },
                  lunch:     { kcal: 560, pro: 26, carbs: 52, fat: 24, cps: 2.70, time: 25 },
-                 dinner:    { kcal: 650, pro: 34, carbs: 58, fat: 28, cps: 3.50, time: 35 } }[mealType]
+                 dinner:    { kcal: 650, pro: 34, carbs: 58, fat: 28, cps: 3.50, time: 35 },
+                 dessert:   { kcal: 420, pro: 5,  carbs: 55, fat: 20, cps: 1.60, time: 30 },
+                 drink:     { kcal: 160, pro: 1,  carbs: 22, fat: 1,  cps: 1.30, time: 8 } }[mealType]
                || { kcal: 600, pro: 28, carbs: 55, fat: 25, cps: 3.00, time: 30 };
   const n = ings.length;
   const meaty = ings.some(i => i.a === 'meat');
   const proteinIng = ings.find(i => i.a === 'meat') || ings[0];
-  return { kcal: Math.max(200, Math.min(950, Math.round(base.kcal + (n - 6) * 12 + (meaty ? 40 : 0)))),
+  return { kcal: Math.max(60, Math.min(950, Math.round(base.kcal + (n - 6) * 12 + (meaty ? 40 : 0)))),
            pro: base.pro + (meaty ? 8 : 0), carbs: base.carbs, fat: base.fat,
            cps: +(base.cps + n * 0.12 + (meaty ? 0.80 : 0)).toFixed(2), time: base.time,
            protein: proteinIng ? proteinIng.n.toLowerCase().split(/[^a-z]+/)[0] : 'mixed' };
@@ -1015,3 +1076,4 @@ $tabs.querySelectorAll('button').forEach(b => b.onclick = () => {
   else goHome({ name: b.dataset.view });
 });
 if (S.prefs) goHome({ name: 'plan' }); else { view = { name: 'boot' }; render(); }
+loadLibrary();

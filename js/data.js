@@ -226,7 +226,7 @@ RECIPES.push(
    steps:['Blend tomatoes (passata in the original), pepper, garlic, vinegar and lime until smooth.','Chill at least 30 min — gazpacho is a cold soup.','Serve with a thread of olive oil.'] },
 );
 
-const MEAL_DEFS = [ ['breakfast','Breakfast'], ['lunch','Lunch'], ['dinner','Dinner'] ];
+const MEAL_DEFS = [ ['breakfast','Breakfast'], ['lunch','Lunch'], ['dinner','Dinner'], ['dessert','Dessert'], ['drink','Drinks'] ];
 const MEAL_ORDER = MEAL_DEFS.map(([id]) => id);
 const mealLabel = id => (MEAL_DEFS.find(([k]) => k === id) || [,'Dinner'])[1];
 
