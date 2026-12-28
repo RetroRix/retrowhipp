@@ -64,3 +64,13 @@ details.cfg summary{font-weight:700;cursor:pointer}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:86px;background:var(--acc);color:#0e1512;font-weight:700;padding:10px 16px;border-radius:99px;font-size:14px;z-index:99;box-shadow:0 4px 18px rgba(0,0,0,.5)}
 .logo{font-size:13px;letter-spacing:.14em;color:#7fd79a;text-transform:uppercase;font-weight:700}
 select.daypick{width:auto;display:inline-block;margin:0}
+.backbtn{width:auto;display:inline-block;padding:8px 16px;margin:0 0 8px;font-size:15px}
+.minirow{display:flex;gap:6px}
+.minirow>*{flex:1;min-width:0}
+.minirow .chip{flex:none;align-self:center}
+.photopick{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 6px}
+.photopick img{width:56px;height:56px;object-fit:cover;border-radius:10px;cursor:pointer;border:2px solid transparent}
+.photopick img.sel{border-color:var(--acc)}
+.ingrow{background:var(--card);border-radius:12px;padding:10px;margin:8px 0}
+.ingrow select,.ingrow input{margin:2px 0}
+.newing{border-top:1px dashed var(--line);margin-top:8px;padding-top:4px}
