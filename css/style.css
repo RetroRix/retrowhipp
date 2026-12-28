@@ -71,6 +71,7 @@ select.daypick{width:auto;display:inline-block;margin:0}
 .photopick{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 6px}
 .photopick img{width:56px;height:56px;object-fit:cover;border-radius:10px;cursor:pointer;border:2px solid transparent}
 .photopick img.sel{border-color:var(--acc)}
+.dayhd{font-weight:800;font-size:15px;margin:16px 2px 2px}
 .ingrow{background:var(--card);border-radius:12px;padding:10px;margin:8px 0}
 .ingrow select,.ingrow input{margin:2px 0}
 .newing{border-top:1px dashed var(--line);margin-top:8px;padding-top:4px}

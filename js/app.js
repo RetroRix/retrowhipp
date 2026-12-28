@@ -26,10 +26,15 @@ function freshState() {
 if (!S) { S = freshState(); save(); }
 if (!Array.isArray(S.customIngredients)) S.customIngredients = [];   // migration for pre-existing saves
 if (!Array.isArray(S.customRecipes)) S.customRecipes = [];
+if (S.prefs && !Array.isArray(S.prefs.meals)) S.prefs.meals = ['dinner'];   // meal levels (2026-12-27): old prefs planned dinner only
+S.plans.forEach(p => (p.days || []).forEach(d => { if (!d.meal) d.meal = 'dinner'; }));   // old plan entries were all dinners
 function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
 
 const allRecipes = () => RECIPES.concat(S.customRecipes);
 const recipeById = id => allRecipes().find(r => r.id === id);
+const mealOf = r => (r && r.mealType) || 'dinner';
+const planMeals = prefs => (prefs && Array.isArray(prefs.meals) && prefs.meals.length)
+  ? MEAL_ORDER.filter(m => prefs.meals.includes(m)) : ['dinner'];
 const $app = document.getElementById('app');
 const $tabs = document.getElementById('tabs');
 const money = n => '$' + n.toFixed(2);
@@ -65,10 +70,11 @@ function passesDiet(r, diet) {
   if (!diet || diet === 'everything') return true;
   return (r.diet || []).includes(diet);
 }
-function eligibleRecipes(prefs, excludeIds) {
+function eligibleRecipes(prefs, excludeIds, mealType) {
   const blocked = blockedSet(prefs.excludes);
   const equip = new Set(prefs.equip || []);
   return allRecipes().filter(r => {
+    if (mealType && mealOf(r) !== mealType) return false;
     if (excludeIds && excludeIds.includes(r.id)) return false;
     if (!passesDiet(r, prefs.diet)) return false;
     if ((r.equip || []).some(e => !equip.has(e))) return false;         // hard: kitchen
@@ -90,29 +96,51 @@ function scoreRecipe(r, prefs, picked) {
   s += Math.random() * 0.6;
   return s;
 }
-function solveWeek(prefs, weekStartISO) {
-  const pool = eligibleRecipes(prefs, []);
-  const days = prefs.days.slice();
-  const picked = [];
-  let spent = 0;
-  const minCps = pool.length ? Math.min.apply(null, pool.map(r => r.cps)) : 0;
-  for (let d = 0; d < days.length; d++) {
-    const remaining = days.length - d - 1;
-    const avail = pool.filter(r => !picked.includes(r));
-    if (!avail.length) break;
-    const sorted = avail.slice().sort((a, b) => scoreRecipe(b, prefs, picked) - scoreRecipe(a, prefs, picked));
-    let choice = sorted.find(r => spent + r.cps * prefs.people + minCps * prefs.people * remaining <= prefs.budget);
-    if (!choice) choice = sorted.slice().sort((a, b) => a.cps - b.cps)[0]; // nothing fits: cheapest, flagged later
-    picked.push(choice); spent += choice.cps * prefs.people;
+/* Exact cheapest way to fill the slots after the current one: meal types
+   partition the slots, so per type it is the sum of the k cheapest recipes
+   still available (k = that type's remaining slots). Used as the budget
+   guard — a static pool minimum underestimates once cheap recipes are used
+   up, which is how a week could drift over budget. */
+function minCompletionCost(pools, picked, futureSlots, candidate) {
+  const byType = {};
+  futureSlots.forEach(s => { byType[s.meal] = (byType[s.meal] || 0) + 1; });
+  let total = 0;
+  for (const type of Object.keys(byType)) {
+    const k = byType[type];
+    const avail = pools[type].filter(r => !picked.includes(r) && r !== candidate).map(r => r.cps).sort((a, b) => a - b);
+    if (avail.length < k) return Infinity;
+    for (let i = 0; i < k; i++) total += avail[i];
   }
-  return buildPlan(prefs, weekStartISO, picked);
+  return total;
+}
+function solveWeek(prefs, weekStartISO) {
+  /* One slot per (cooking day × enabled meal). Picks run slot by slot with a
+     single shared budget across breakfast, lunch and dinner. */
+  const meals = planMeals(prefs);
+  const slots = [];
+  prefs.days.forEach(day => meals.forEach(meal => slots.push({ day, meal })));
+  const pools = {};
+  meals.forEach(m => { pools[m] = eligibleRecipes(prefs, [], m); });
+  const picked = [];   // recipes chosen so far (variety/shared-ingredient scoring)
+  const picks = [];    // {day, meal, recipe}
+  let spent = 0;
+  for (let s = 0; s < slots.length; s++) {
+    const slot = slots[s];
+    const avail = pools[slot.meal].filter(r => !picked.includes(r));
+    if (!avail.length) continue;   // no recipe of this meal type survives the filters — slot stays empty
+    const sorted = avail.slice().sort((a, b) => scoreRecipe(b, prefs, picked) - scoreRecipe(a, prefs, picked));
+    let choice = sorted.find(r => spent + (r.cps + minCompletionCost(pools, picked, slots.slice(s + 1), r)) * prefs.people <= prefs.budget);
+    if (!choice) choice = sorted.slice().sort((a, b) => a.cps - b.cps)[0]; // nothing fits: cheapest, flagged later
+    picked.push(choice); picks.push({ day: slot.day, meal: slot.meal, recipe: choice }); spent += choice.cps * prefs.people;
+  }
+  return buildPlan(prefs, weekStartISO, picks);
 }
 function swapCandidates(prefs, plan, dayIdx) {
   const cur = plan.days[dayIdx];
   const others = plan.days.filter((_, i) => i !== dayIdx).map(d => recipeById(d.recipeId)).filter(Boolean);
   const spentOthers = plan.days.reduce((t, d, i) => i === dayIdx ? t : t + recipeById(d.recipeId).cps * plan.people, 0);
   const room = prefs.budget - spentOthers;
-  const pool = eligibleRecipes(prefs, plan.days.map(d => d.recipeId));
+  const pool = eligibleRecipes(prefs, plan.days.map(d => d.recipeId), cur.meal || 'dinner');
   return pool.map(r => ({ r, fits: r.cps * plan.people <= room, score: scoreRecipe(r, prefs, others) }))
              .sort((a, b) => (b.fits - a.fits) || (b.score - a.score));
 }
@@ -143,11 +171,11 @@ function aggregateItems(plan) {
   });
   return items.sort((a, b) => AISLE_ORDER.indexOf(a.aisle) - AISLE_ORDER.indexOf(b.aisle) || a.name.localeCompare(b.name));
 }
-function buildPlan(prefs, weekStartISO, pickedRecipes) {
+function buildPlan(prefs, weekStartISO, picks) {
   const plan = {
     id: 'p' + Date.now().toString(36) + Math.floor(Math.random() * 999),
     weekStart: weekStartISO, store: prefs.store, people: prefs.people, budget: prefs.budget,
-    days: pickedRecipes.map((r, i) => ({ day: prefs.days[i], recipeId: r.id, servings: prefs.people })),
+    days: picks.map(pk => ({ day: pk.day, meal: pk.meal, recipeId: pk.recipe.id, servings: prefs.people })),
     createdAt: new Date().toISOString(),
   };
   plan.consumedTotal = +plan.days.reduce((t, d) => t + recipeById(d.recipeId).cps * d.servings, 0).toFixed(2);
@@ -196,7 +224,8 @@ function go(v) {
 }
 function goHome(v) { histStack = []; view = v; render(); window.scrollTo(0, 0); }  // tab roots / completed flows
 const BACK_FALLBACK = { recipe: 'plan', swap: 'plan', grocery: 'plan', insights: 'plan', library: 'plan',
-                        favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library' };
+                        favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library',
+                        online: 'library', onlinepreview: 'online' };
 function goBack() {
   const prev = histStack.pop();
   if (prev) { view = prev; render(); window.scrollTo(0, 0); return; }
@@ -209,7 +238,7 @@ function wireBack() { const b = document.getElementById('backBtn'); if (b) b.onc
 function render() {
   const hasPrefs = !!S.prefs;
   $tabs.style.display = hasPrefs ? 'flex' : 'none';
-  const tabFor = { recipe: 'plan', swap: 'plan', favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library' }[view.name] || view.name;
+  const tabFor = { recipe: 'plan', swap: 'plan', favpick: 'library', create: 'library', addingredient: 'library', historyplan: 'library', online: 'library', onlinepreview: 'library' }[view.name] || view.name;
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === tabFor));
   if (!hasPrefs) return viewOnboarding();
   switch (view.name) {
@@ -223,6 +252,8 @@ function render() {
     case 'create': return viewCreate();
     case 'addingredient': return viewAddIngredient();
     case 'historyplan': return viewHistoryPlan();
+    case 'online': return viewOnline();
+    case 'onlinepreview': return viewOnlinePreview();
     default: return viewPlan();
   }
 }
@@ -232,6 +263,7 @@ let OB = null;
 let stashPrefs = null;   // prefs kept when "Start over" is tapped, so step 1 can go back to the plan
 function viewOnboarding() {
   if (!OB) OB = { step: 1, store: 'walmart', budget: 100, people: 4, days: ['Mon','Tue','Wed','Thu','Fri'],
+                  meals: (stashPrefs && Array.isArray(stashPrefs.meals) && stashPrefs.meals.length) ? stashPrefs.meals.slice() : ['dinner'],
                   chips: ['quick','highprotein'], equip: ['stove','oven'], diet: 'everything', excludes: [] };
   if (OB.step === 1) {
     $app.innerHTML = `<div class="logo">RetroWhipp</div><h1>Where do you shop?</h1>
@@ -254,11 +286,15 @@ function viewOnboarding() {
       ${[1,2,3,4,5,6].map(n => `<button class="chip ${OB.people === n ? 'on' : ''}" data-people="${n}">${n} ${n === 1 ? 'person' : 'people'}</button>`).join('')}</div>
       <div class="card"><div class="muted" style="margin-bottom:6px">Cooking days</div>
       ${DAYS.map(d => `<button class="chip ${OB.days.includes(d) ? 'on' : ''}" data-day="${d}">${d}</button>`).join('')}</div>
-      <button class="btn" id="obNext" ${OB.days.length ? '' : 'disabled'}>Continue</button>
+      <div class="card"><div class="muted" style="margin-bottom:6px">Meals to plan</div>
+      ${MEAL_DEFS.map(([id, label]) => `<button class="chip ${OB.meals.includes(id) ? 'on' : ''}" data-mealsel="${id}">${label}</button>`).join('')}
+      <div class="muted" style="margin-top:6px">Your budget covers everything you turn on. Dinner only = the classic RetroWhipp week.</div></div>
+      <button class="btn" id="obNext" ${OB.days.length && OB.meals.length ? '' : 'disabled'}>Continue</button>
       <button class="btn ghost" id="obBack">Back</button>`;
     document.getElementById('obBudget').oninput = e => { OB.budget = +e.target.value; document.getElementById('obBudgetVal').textContent = '$' + OB.budget; };
     $app.querySelectorAll('[data-people]').forEach(b => b.onclick = () => { OB.people = +b.dataset.people; viewOnboarding(); });
     $app.querySelectorAll('[data-day]').forEach(b => b.onclick = () => { const d = b.dataset.day; OB.days = OB.days.includes(d) ? OB.days.filter(x => x !== d) : DAYS.filter(x => OB.days.includes(x) || x === d); viewOnboarding(); });
+    $app.querySelectorAll('[data-mealsel]').forEach(b => b.onclick = () => { const m = b.dataset.mealsel; OB.meals = OB.meals.includes(m) ? OB.meals.filter(x => x !== m) : MEAL_ORDER.filter(x => OB.meals.includes(x) || x === m); viewOnboarding(); });
     document.getElementById('obNext').onclick = () => { OB.step = 3; viewOnboarding(); window.scrollTo(0,0); };
     document.getElementById('obBack').onclick = () => { OB.step = 1; viewOnboarding(); };
   } else {
@@ -285,7 +321,7 @@ function viewOnboarding() {
     document.getElementById('obExAdd').onclick = () => { const v = document.getElementById('obExInput').value.trim(); if (v && !OB.excludes.includes(v)) { OB.excludes.push(v); viewOnboarding(); } };
     document.getElementById('obBack').onclick = () => { OB.step = 2; viewOnboarding(); };
     document.getElementById('obCreate').onclick = () => {
-      S.prefs = { store: OB.store, budget: OB.budget, people: OB.people, days: OB.days.slice(),
+      S.prefs = { store: OB.store, budget: OB.budget, people: OB.people, days: OB.days.slice(), meals: OB.meals.slice(),
                   chips: OB.chips.slice(), equip: OB.equip.slice(), diet: OB.diet, excludes: OB.excludes.slice() };
       save(); viewGenerating(mondayOf(new Date()).toISOString().slice(0, 10));
     };
@@ -295,7 +331,7 @@ function viewGenerating(weekStartISO, offsetWeeks) {
   $tabs.style.display = 'none';
   $app.innerHTML = `<div class="logo">RetroWhipp</div><h1>Planning your week…</h1><div class="spin"></div>
     <p style="text-align:center" class="muted">Filtering by diet, allergies &amp; kitchen<br>Scoring for your priorities<br>Balancing the week under ${money(S.prefs.budget)}<br>Building your grocery list</p>
-    <div class="card"><b>How it decides</b><p class="muted">Hard filters first — anything with an excluded ingredient is out, period. Then one dinner per cooking day that keeps the total under your cap, favoring variety and shared ingredients.</p></div>`;
+    <div class="card"><b>How it decides</b><p class="muted">Hard filters first — anything with an excluded ingredient is out, period. Then one meal per slot you turned on (breakfast, lunch, dinner) that keeps the whole week under your cap, favoring variety and shared ingredients.</p></div>`;
   setTimeout(() => {
     const plan = solveWeek(S.prefs, weekStartISO);
     if (!plan.days.length) { toast('No recipes survive those filters — loosen a filter'); OB = null; goHome({ name: 'boot' }); return; }
@@ -307,9 +343,12 @@ function viewGenerating(weekStartISO, offsetWeeks) {
 function planHeaderHTML(plan) {
   const pct = Math.min(100, Math.round(plan.consumedTotal / plan.budget * 100));
   const avgK = plan.days.length ? Math.round(plan.days.reduce((t, d) => t + (recipeById(d.recipeId) || { kcal: 0 }).kcal, 0) / plan.days.length) : 0;
+  const nDays = new Set(plan.days.map(d => d.day)).size;
+  const multiMeal = new Set(plan.days.map(d => d.meal || 'dinner')).size > 1;
+  const whatTxt = multiMeal ? `${plan.days.length} meals over ${nDays} days` : `${plan.days.length} dinners`;
   let h = `<div class="card"><div style="display:flex;justify-content:space-between"><b>${money(plan.consumedTotal)} of ${money(plan.budget)}</b><span class="muted">${storeById(plan.store).name}</span></div>
     <div class="progress"><i class="${plan.overBudget ? 'over' : ''}" style="width:${pct}%"></i></div>
-    <div class="muted">${pct}% of budget · ${plan.days.length} dinners · avg ${avgK} kcal${plan.overBudget ? ' · <span style="color:#e0654f">over budget — nothing in the library fit the cap with these filters</span>' : ''}</div></div>`;
+    <div class="muted">${pct}% of budget · ${whatTxt} · avg ${avgK} kcal${multiMeal ? '/meal' : ''}${plan.overBudget ? ' · <span style="color:#e0654f">over budget — nothing in the library fit the cap with these filters</span>' : ''}</div></div>`;
   if (storeById(plan.store).bulk) {
     h += `<div class="card"><div class="secttl">Costco math — both numbers, honestly</div>
       <div class="check"><span>Basket total at the register (bulk packs)</span><b>${money(plan.basketTotal)}</b></div>
@@ -319,11 +358,24 @@ function planHeaderHTML(plan) {
   }
   return h;
 }
-function mealRowHTML(plan, d, i) {
+function mealRowHTML(plan, d, i, grouped) {
   const r = recipeById(d.recipeId); if (!r) return '';
+  const title = grouped ? `${mealLabel(d.meal || 'dinner')} — ${esc(r.name)}` : `${d.day} — ${esc(r.name)}`;
   return `<div class="meal" data-meal="${i}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}">
-    <div><b>${d.day} — ${esc(r.name)}</b><span>${r.time} min · ${r.kcal} kcal · serves ${d.servings}</span></div>
+    <div><b>${title}</b><span>${r.time} min · ${r.kcal} kcal · serves ${d.servings}</span></div>
     <div class="pp"><b>${money(r.cps)}</b><span>per person</span></div></div>`;
+}
+/* Dinner-only plans render exactly as before (flat rows). Multi-meal plans
+   group each day under a day heading with one sub-row per meal slot. */
+function planDaysHTML(plan) {
+  const multi = new Set(plan.days.map(d => d.meal || 'dinner')).size > 1;
+  if (!multi) return plan.days.map((d, i) => mealRowHTML(plan, d, i, false)).join('');
+  let h = '', lastDay = null;
+  plan.days.forEach((d, i) => {
+    if (d.day !== lastDay) { h += `<div class="dayhd">${d.day}</div>`; lastDay = d.day; }
+    h += mealRowHTML(plan, d, i, true);
+  });
+  return h;
 }
 function viewPlan() {
   const plan = currentPlan();
@@ -331,10 +383,10 @@ function viewPlan() {
   const nextMonday = mondayOf(new Date(plan.weekStart + 'T00:00:00')); nextMonday.setDate(nextMonday.getDate() + 7);
   $app.innerHTML = `<div class="logo">RetroWhipp</div><h1>Week of ${fmtRange(plan)}</h1>
     ${planHeaderHTML(plan)}
-    ${plan.days.map((d, i) => mealRowHTML(plan, d, i)).join('')}
+    ${planDaysHTML(plan)}
     <button class="btn" id="toList">🛒 Grocery list — ${plan.items.length} items · ${money(plan.basketTotal)}</button>
     <div class="bar"><button class="btn ghost" id="regen">↻ Regenerate week</button><button class="btn ghost" id="ahead">Plan next week</button></div>
-    <p class="muted" style="text-align:center">Tap a meal for its recipe — or swap just that day</p>
+    <p class="muted" style="text-align:center">Tap a meal for its recipe — or swap just that slot</p>
     <button class="btn ghost" id="redoPrefs">⚙ Start over (change store, budget, tastes)</button>`;
   $app.querySelectorAll('[data-meal]').forEach(el => el.onclick = () => go({ name: 'recipe', planId: plan.id, dayIdx: +el.dataset.meal }));
   document.getElementById('toList').onclick = () => go({ name: 'grocery', planId: plan.id });
@@ -351,10 +403,11 @@ function viewRecipe() {
   const fav = S.favorites.includes(r.id);
   const mult = day.servings / plan.people; // servings scaler relative to plan size
   $app.innerHTML = `${backBtnHTML('Back')}
-    <h1>${esc(r.name)}</h1><p class="step">${day.day} · ${r.time} min · Serves <span id="srvN">${day.servings}</span>
+    <h1>${esc(r.name)}</h1><p class="step">${day.day} · ${mealLabel(day.meal || 'dinner')} · ${r.time} min · Serves <span id="srvN">${day.servings}</span>
     <button class="chip" id="srvMinus">−</button> <button class="chip" id="srvPlus">+</button></p>
     <img class="heroimg" src="${esc(r.img)}" alt="${esc(r.name)}">
     <div class="kv"><div><b>${r.kcal}</b><span>kcal</span></div><div><b>${r.pro}g</b><span>protein</span></div><div><b>${r.carbs}g</b><span>carbs</span></div><div><b>${r.fat}g</b><span>fat</span></div><div><b>${money(r.cps)}</b><span>per person</span></div></div>
+    ${r.est ? `<p class="muted">Online recipe — nutrition and cost are ${PRICEBOOK.tier} estimates worked out from its ingredients.${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : ''}</p>` : ''}
     <div class="card"><div class="secttl">Ingredients — what you need</div><ul class="ing">
     ${r.ingredients.map(i => `<li>${esc(i.n)} — ${fmtQty(i.q * day.servings)} ${esc(i.u)} <span class="muted">(${esc(priceFor(i, plan.store).packLabel)}, ${money(priceFor(i, plan.store).packPrice)} · ${PRICEBOOK.tier})</span></li>`).join('')}</ul>
     <p class="muted">Prices: ${PRICEBOOK.source}, ${PRICEBOOK.date} — ${PRICEBOOK.tier}. Pack price = the pack you actually buy.</p></div>
@@ -376,7 +429,7 @@ function viewSwap() {
   const cur = recipeById(plan.days[dayIdx].recipeId);
   const cands = swapCandidates(S.prefs, plan, dayIdx);
   $app.innerHTML = `${backBtnHTML('Back')}
-    <h1>Swap ${plan.days[dayIdx].day}'s dinner</h1><p class="step">Now: ${esc(cur.name)} · ${money(cur.cps)}/person. Alternatives re-checked against your remaining budget and filters.</p>
+    <h1>Swap ${plan.days[dayIdx].day}'s ${mealLabel(plan.days[dayIdx].meal || 'dinner').toLowerCase()}</h1><p class="step">Now: ${esc(cur.name)} · ${money(cur.cps)}/person. Alternatives re-checked against your remaining budget and filters.</p>
     ${cands.length ? cands.map((c, i) => `<div class="meal" data-swap="${i}"><img class="thumb" src="${esc(c.r.img)}" alt="${esc(c.r.name)}">
       <div><b>${esc(c.r.name)}</b><span>${c.r.time} min · ${c.r.kcal} kcal</span></div>
       <div class="pp"><b>${money(c.r.cps)}</b><span>per person</span>${c.fits ? '' : '<br><span class="tag">over budget</span>'}</div></div>`).join('')
@@ -507,16 +560,18 @@ function viewLibrary() {
   const favs = S.favorites.map(recipeById).filter(Boolean);
   $app.innerHTML = `${backBtnHTML('Back')}<div class="logo">RetroWhipp</div><h1>Library</h1>
     <h3 class="sec">♥ Favorites</h3>
-    ${favs.length ? favs.map(r => `<div class="meal" data-fav="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}"><div><b>${esc(r.name)}</b><span>${r.time} min · ${r.kcal} kcal</span></div><div class="pp"><b>${money(r.cps)}</b><span>per person</span></div></div>`).join('') : '<div class="empty">No favorites yet — tap ♡ on any recipe.</div>'}
+    ${favs.length ? favs.map(r => `<div class="meal" data-fav="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}"><div><b>${esc(r.name)}</b><span>${r.time} min · ${r.kcal} kcal · ${mealLabel(mealOf(r))}</span></div><div class="pp"><b>${money(r.cps)}</b><span>per person</span></div></div>`).join('') : '<div class="empty">No favorites yet — tap ♡ on any recipe.</div>'}
     <h3 class="sec">📅 Past weeks</h3>
-    ${S.plans.length ? S.plans.slice().reverse().map(p => `<div class="meal" data-hist="${p.id}"><div><b>Week of ${fmtRange(p)}</b><span>${storeById(p.store).name} · ${p.days.length} dinners · ${p.overBudget ? 'over budget' : 'on budget'}</span></div><div class="pp"><b>${money(p.basketTotal)}</b><span>basket</span></div></div>`).join('') : '<div class="empty">No weeks planned yet.</div>'}
+    ${S.plans.length ? S.plans.slice().reverse().map(p => `<div class="meal" data-hist="${p.id}"><div><b>Week of ${fmtRange(p)}</b><span>${storeById(p.store).name} · ${p.days.length} meals · ${p.overBudget ? 'over budget' : 'on budget'}</span></div><div class="pp"><b>${money(p.basketTotal)}</b><span>basket</span></div></div>`).join('') : '<div class="empty">No weeks planned yet.</div>'}
     <h3 class="sec">🍳 Your recipes</h3>
     <p class="muted">Recipes you create join the planner pool like any other recipe — tap one to slot it into this week.</p>
-    ${S.customRecipes.length ? S.customRecipes.map(r => `<div class="meal" data-mine="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}"><div><b>${esc(r.name)}</b><span>${r.time} min · ${r.kcal} kcal · yours</span></div>
+    ${S.customRecipes.length ? S.customRecipes.map(r => `<div class="meal" data-mine="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}"><div><b>${esc(r.name)}</b><span>${r.time} min · ${r.kcal} kcal · ${mealLabel(mealOf(r))}${r.est ? ' · online' : ' · yours'}</span></div>
       <div class="pp"><b>${money(r.cps)}</b><span>per person</span><br>
       <button class="chip" data-favmine="${r.id}">${S.favorites.includes(r.id) ? '♥' : '♡'}</button>
       <button class="chip" data-delrecipe="${r.id}">🗑</button></div></div>`).join('') : '<div class="empty">No recipes of your own yet — create your first one below.</div>'}
     <button class="btn" id="toCreate">Create a recipe</button>
+    <button class="btn ghost" id="toOnline">🌐 Browse online recipes — free</button>
+    <p class="muted">Search TheMealDB and Forkify (both free, no accounts). Save any recipe and it joins your planner pool, favorites and grocery lists.</p>
     <h3 class="sec">🧂 Your ingredients</h3>
     <p class="muted">Your own ingredients, with your prices — they show up in the recipe creator and on grocery lists.</p>
     ${S.customIngredients.length ? S.customIngredients.map(ci => `<div class="check"><span>${esc(ci.n)} <span class="muted">· ${esc(ci.pl)} · ${esc(AISLES[ci.a] || ci.a)}</span></span><span><b>${money(ci.pp)}</b> <button class="chip" data-deling="${ci.id}">🗑</button></span></div>`).join('') : '<div class="empty">No ingredients of your own yet.</div>'}
@@ -550,14 +605,19 @@ function viewLibrary() {
     S.customIngredients = S.customIngredients.filter(x => x.id !== b.dataset.deling); save(); viewLibrary();
   });
   document.getElementById('toCreate').onclick = () => { CR = defaultCR(); go({ name: 'create' }); };
+  document.getElementById('toOnline').onclick = () => go({ name: 'online' });
   document.getElementById('toAddIng').onclick = () => go({ name: 'addingredient' });
   document.getElementById('wipe').onclick = () => { if (confirm('Erase everything — preferences, history, favorites, pantry, your recipes and ingredients?')) { localStorage.removeItem(LS_KEY); S = freshState(); OB = null; stashPrefs = null; save(); goHome({ name: 'boot' }); } };
 }
 function viewFavPick() {
   const plan = currentPlan(); const r = recipeById(view.recipeId); if (!plan || !r) return;
+  const mt = mealOf(r);
+  const multi = new Set(plan.days.map(d => d.meal || 'dinner')).size > 1;
+  const slots = plan.days.map((d, i) => ({ d, i })).filter(x => (x.d.meal || 'dinner') === mt);
   $app.innerHTML = `${backBtnHTML('Back')}
-    <h1>Slot ${esc(r.name)} into this week</h1><p class="step">Pick the day it replaces (week of ${fmtRange(plan)}).</p>
-    ${plan.days.map((d, i) => `<div class="meal" data-day="${i}"><img class="thumb" src="${esc(recipeById(d.recipeId).img)}" alt=""><div><b>${d.day} — now: ${esc(recipeById(d.recipeId).name)}</b><span>tap to replace with ${esc(r.name)}</span></div></div>`).join('')}`;
+    <h1>Slot ${esc(r.name)} into this week</h1><p class="step">${multi ? `Pick the ${mealLabel(mt).toLowerCase()} it replaces (week of ${fmtRange(plan)}).` : `Pick the day it replaces (week of ${fmtRange(plan)}).`}</p>
+    ${slots.length ? slots.map(({ d, i }) => `<div class="meal" data-day="${i}"><img class="thumb" src="${esc(recipeById(d.recipeId).img)}" alt=""><div><b>${d.day}${multi ? ' ' + mealLabel(mt) : ''} — now: ${esc(recipeById(d.recipeId).name)}</b><span>tap to replace with ${esc(r.name)}</span></div></div>`).join('')
+    : `<div class="empty">This week has no ${mealLabel(mt)} slots — turn ${mealLabel(mt)} on under "Meals to plan" in Start Over, and ${esc(r.name)} can slot in.</div>`}`;
   wireBack();
   $app.querySelectorAll('[data-day]').forEach(el => el.onclick = () => {
     plan.days[+el.dataset.day].recipeId = r.id;
@@ -572,7 +632,7 @@ function viewHistoryPlan() {
   $app.innerHTML = `${backBtnHTML('Back')}
     <h1>Week of ${fmtRange(plan)}</h1><p class="step">${storeById(plan.store).name} · planned ${new Date(plan.createdAt).toLocaleDateString('en-US')}</p>
     ${planHeaderHTML(plan)}
-    ${plan.days.map((d, i) => mealRowHTML(plan, d, i)).join('')}
+    ${planDaysHTML(plan)}
     <button class="btn" id="reuse">Make this my current week</button>
     <button class="btn ghost" id="histList">See its grocery list</button>`;
   wireBack();
@@ -641,7 +701,7 @@ function viewAddIngredient() {
 /* Create-recipe form state lives in CR so chip/photo re-renders never lose typed text. */
 let CR = null;
 function blankRow() { return { sel: '', qty: '', unit: '', nName: '', nDept: 'produce', nPackLabel: '', nPackPrice: '', nPackQty: '' }; }
-function defaultCR() { return { name: '', img: '', imgUrl: '', time: '', serves: '4', kcal: '', pro: '', carbs: '', fat: '', cps: '', steps: '', diet: [], tags: [], equip: [], rows: [blankRow()] }; }
+function defaultCR() { return { name: '', mealType: 'dinner', img: '', imgUrl: '', time: '', serves: '4', kcal: '', pro: '', carbs: '', fat: '', cps: '', steps: '', diet: [], tags: [], equip: [], rows: [blankRow()] }; }
 function snapshotCR() {
   if (!CR) return;
   const g = id => { const el = document.getElementById(id); return el ? el.value : ''; };
@@ -677,6 +737,8 @@ function viewCreate() {
     <h1>Create your own recipe</h1>
     <p class="step">Build it from the ingredient list — or add brand-new ingredients right in the rows. It joins the planner pool, can be favorited and slotted into a week, and its ingredients land on the grocery list with real pack pricing.</p>
     <label class="flabel">Recipe name</label><input type="text" id="crName" placeholder="Grandma's chicken soup" value="${esc(CR.name)}">
+    <label class="flabel">Meal</label>
+    <div>${MEAL_DEFS.map(([id, label]) => `<button class="chip ${CR.mealType === id ? 'on' : ''}" data-crmeal="${id}" type="button">${label}</button>`).join('')}</div>
     <label class="flabel">Photo — tap one of the app's photos…</label>
     <div class="photopick">${photos.map(p => `<img src="${esc(p)}" data-photo="${esc(p)}" class="${CR.img === p && !CR.imgUrl ? 'sel' : ''}" alt="">`).join('')}</div>
     <label class="flabel">…or paste a photo link</label><input type="url" id="crImgUrl" placeholder="https://…" value="${esc(CR.imgUrl)}">
@@ -703,6 +765,7 @@ function viewCreate() {
     <p class="muted" id="crMsg"></p>`;
   wireBack();
   const tog = (arr, v) => arr.includes(v) ? arr.filter(x => x !== v) : arr.concat(v);
+  $app.querySelectorAll('[data-crmeal]').forEach(b => b.onclick = () => { snapshotCR(); CR.mealType = b.dataset.crmeal; viewCreate(); });
   $app.querySelectorAll('[data-crdiet]').forEach(b => b.onclick = () => { snapshotCR(); CR.diet = tog(CR.diet, b.dataset.crdiet); viewCreate(); });
   $app.querySelectorAll('[data-crtag]').forEach(b => b.onclick = () => { snapshotCR(); CR.tags = tog(CR.tags, b.dataset.crtag); viewCreate(); });
   $app.querySelectorAll('[data-crequip]').forEach(b => b.onclick = () => { snapshotCR(); CR.equip = tog(CR.equip, b.dataset.crequip); viewCreate(); });
@@ -748,12 +811,200 @@ function saveCreatedRecipe() {
   const cpsOverride = parseFloat(CR.cps);
   const cps = cpsOverride > 0 ? +cpsOverride.toFixed(2) : +(ings.reduce((t, i) => t + (i.pq > 0 ? i.pp * i.q / i.pq : 0), 0)).toFixed(2) || 2.5;
   const img = CR.imgUrl.trim() || CR.img || defaultPhotoFor(ings[0].n);
-  S.customRecipes.push({ id: 'custom' + Date.now().toString(36), name, img,
+  S.customRecipes.push({ id: 'custom' + Date.now().toString(36), name, mealType: CR.mealType || 'dinner', img,
     time: parseInt(CR.time) || 30,
     kcal: parseInt(CR.kcal) || 550, pro: parseInt(CR.pro) || 30, carbs: parseInt(CR.carbs) || 50, fat: parseInt(CR.fat) || 22,
     cps, protein: ings[0].n.toLowerCase().split(/[^a-z]+/)[0] || 'custom',
     tags: CR.tags.slice(), diet: CR.diet.slice(), equip: CR.equip.slice(), ingredients: ings, steps: stepLines });
   CR = null; save(); toast('Recipe saved — it can now appear in plans'); goHome({ name: 'library' });
+}
+
+/* ---------- online library: TheMealDB + Forkify (both free, no keys) ---------- */
+let ONLINE = { q: '', source: 'both', results: [], status: '', searched: false, detail: null, previewKey: '', mealType: 'dinner', mealTypeTouched: false };
+async function fetchJSON(url, ms) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms || 12000);
+  try { const r = await fetch(url, { signal: ctl.signal }); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+async function searchMealDB(q) {
+  const j = await fetchJSON('https://www.themealdb.com/api/json/v1/1/search.php?s=' + encodeURIComponent(q));
+  return (j.meals || []).map(m => ({ src: 'mealdb', id: m.idMeal, name: m.strMeal, img: m.strMealThumb,
+    sub: [m.strCategory, m.strArea].filter(Boolean).join(' · '), raw: m }));
+}
+async function searchForkify(q) {
+  const j = await fetchJSON('https://forkify-api.herokuapp.com/api/v2/recipes?search=' + encodeURIComponent(q));
+  return ((j.data && j.data.recipes) || []).map(r => ({ src: 'forkify', id: r.id, name: r.title,
+    img: String(r.image_url || '').replace(/^http:\/\//, 'https://'), sub: r.publisher || '', raw: r }));
+}
+function guessMealType(name, category) {
+  if (category === 'Breakfast') return 'breakfast';
+  const s = ((name || '') + ' ' + (category || '')).toLowerCase();
+  if (/breakfast|pancake|omelette|omelet|porridge|french toast|waffle|benedict|shakshuka|granola/.test(s)) return 'breakfast';
+  if (/salad|soup|gazpacho|sandwich|wrap|starter|chowder|bruschetta|side/.test(s)) return 'lunch';
+  return 'dinner';
+}
+function parseQty(str) {
+  if (!str) return { qty: null, unit: '' };
+  const s = String(str).trim().replace(/½/g, ' 1/2').replace(/¼/g, ' 1/4').replace(/¾/g, ' 3/4').replace(/⅓/g, ' 1/3').replace(/⅔/g, ' 2/3');
+  const m = s.match(/^([\d\s\/\.]+)\s*(.*)$/);
+  if (!m) return { qty: null, unit: s.slice(0, 14) };
+  let qty = 0, ok = false;
+  m[1].trim().split(/\s+/).forEach(tok => {
+    if (!tok) return;
+    if (tok.includes('/')) { const ab = tok.split('/'); const v = parseFloat(ab[0]) / parseFloat(ab[1]); if (!isNaN(v)) { qty += v; ok = true; } }
+    else { const v = parseFloat(tok); if (!isNaN(v)) { qty += v; ok = true; } }
+  });
+  const unit = ((m[2] || '').trim().split(/[\s,]+/)[0] || '').slice(0, 12);
+  return { qty: ok ? qty : null, unit };
+}
+function mealdbDetail(res) {
+  const m = res.raw; const ings = [];
+  for (let i = 1; i <= 20; i++) {
+    const n = (m['strIngredient' + i] || '').trim(); if (!n) continue;
+    const pq = parseQty(m['strMeasure' + i] || '');
+    ings.push({ qty: pq.qty, unit: pq.unit, name: n });
+  }
+  const steps = String(m.strInstructions || '').split(/\r?\n+/).map(s => s.replace(/^\s*(step\s*)?\d+[\.\)]?\s*/i, '').trim()).filter(s => s.length > 2);
+  return { key: 'mealdb:' + res.id, name: res.name, img: res.img, sub: 'TheMealDB · ' + res.sub, servings: 4, time: null,
+           ingredients: ings, steps: steps.length ? steps : null,
+           sourceUrl: m.strSource || '', sourceName: 'TheMealDB', mealTypeGuess: guessMealType(res.name, m.strCategory) };
+}
+function forkifyDetail(res, d) {
+  return { key: 'forkify:' + res.id, name: d.title || res.name,
+    img: String(d.image_url || res.img).replace(/^http:\/\//, 'https://'),
+    sub: 'Forkify · ' + (d.publisher || res.sub), servings: d.servings || 4, time: d.cooking_time || null,
+    ingredients: (d.ingredients || []).map(i => ({ qty: (typeof i.quantity === 'number' ? i.quantity : null), unit: i.unit || '', name: i.description || '' })),
+    steps: null, sourceUrl: d.source_url || '', sourceName: d.publisher || 'the source',
+    mealTypeGuess: guessMealType(res.name, '') };
+}
+function onlineResultsHTML() {
+  if (ONLINE.status) return `<div class="empty">${esc(ONLINE.status)}</div>`;
+  if (!ONLINE.searched) return '<div class="empty">Type what you are hungry for and hit Search.</div>';
+  if (!ONLINE.results.length) return '<div class="empty">No matches from the online libraries. Try a shorter word — "chicken", "pasta", "soup".</div>';
+  return ONLINE.results.map((r, i) => `<div class="meal" data-on="${i}"><img class="thumb" src="${esc(r.img)}" alt="" loading="lazy">
+    <div><b>${esc(r.name)}</b><span>${esc(r.sub)}</span></div>
+    <div class="pp"><span class="tag ${r.src === 'mealdb' ? 'green' : ''}">${r.src === 'mealdb' ? 'TheMealDB' : 'Forkify'}</span></div></div>`).join('');
+}
+function viewOnline() {
+  $app.innerHTML = `${backBtnHTML('Back')}
+    <h1>Browse online recipes</h1>
+    <p class="step">Free libraries, no accounts, no keys: TheMealDB and Forkify. Save one and it joins your recipes — planner, favorites, grocery list and all.</p>
+    <div class="minirow"><input type="text" id="onQ" placeholder="Search — chicken, pancakes, soup…" value="${esc(ONLINE.q)}"><button class="chip" id="onGo" type="button">Search</button></div>
+    <div>${[['both','Both sources'],['mealdb','TheMealDB'],['forkify','Forkify']].map(([v, l]) => `<button class="chip ${ONLINE.source === v ? 'on' : ''}" data-onsrc="${v}">${l}</button>`).join('')}</div>
+    <div id="onResults">${onlineResultsHTML()}</div>`;
+  wireBack();
+  const run = async () => {
+    const q = document.getElementById('onQ').value.trim(); ONLINE.q = q;
+    if (!q) { ONLINE.status = 'Type something to search for first.'; ONLINE.searched = false; viewOnline(); return; }
+    ONLINE.status = 'Searching the free libraries…'; ONLINE.searched = true; ONLINE.results = [];
+    const box = document.getElementById('onResults'); if (box) box.innerHTML = onlineResultsHTML();
+    const jobs = [];
+    if (ONLINE.source !== 'forkify') jobs.push(searchMealDB(q).then(rs => ({ ok: true, rs })).catch(() => ({ ok: false, rs: [] })));
+    if (ONLINE.source !== 'mealdb') jobs.push(searchForkify(q).then(rs => ({ ok: true, rs })).catch(() => ({ ok: false, rs: [] })));
+    const settled = await Promise.all(jobs);
+    if (view.name !== 'online') return;
+    ONLINE.results = settled.reduce((t, x) => t.concat(x.rs), []).slice(0, 40);
+    ONLINE.status = settled.every(x => !x.ok) ? 'The online libraries did not answer — check your connection and try again. Your saved recipes still work offline.' : '';
+    viewOnline();
+  };
+  document.getElementById('onGo').onclick = run;
+  document.getElementById('onQ').addEventListener('keydown', e => { if (e.key === 'Enter') run(); });
+  $app.querySelectorAll('[data-onsrc]').forEach(b => b.onclick = () => { ONLINE.q = document.getElementById('onQ').value; ONLINE.source = b.dataset.onsrc; viewOnline(); });
+  $app.querySelectorAll('[data-on]').forEach(el => el.onclick = () => go({ name: 'onlinepreview', ix: +el.dataset.on }));
+}
+function viewOnlinePreview() {
+  const res = ONLINE.results[view.ix];
+  if (!res) { goBack(); return; }
+  const key = res.src + ':' + res.id;
+  if (ONLINE.previewKey !== key) { ONLINE.previewKey = key; ONLINE.detail = null; ONLINE.mealTypeTouched = false; }
+  if (res.src === 'mealdb') return renderOnlinePreview(mealdbDetail(res));
+  if (ONLINE.detail && ONLINE.detail.key === key) return renderOnlinePreview(ONLINE.detail.d);
+  $app.innerHTML = `${backBtnHTML('Back')}<h1>${esc(res.name)}</h1><div class="spin"></div><p style="text-align:center" class="muted">Fetching the recipe from Forkify…</p>`;
+  wireBack();
+  fetchJSON('https://forkify-api.herokuapp.com/api/v2/recipes/' + encodeURIComponent(res.id))
+    .then(j => { ONLINE.detail = { key, d: forkifyDetail(res, (j.data && j.data.recipe) || {}) }; if (view.name === 'onlinepreview') renderOnlinePreview(ONLINE.detail.d); })
+    .catch(() => { if (view.name === 'onlinepreview') { $app.innerHTML = `${backBtnHTML('Back')}<h1>${esc(res.name)}</h1><div class="empty">Forkify did not answer just now. Try again, or pick another recipe.</div>`; wireBack(); } });
+}
+function renderOnlinePreview(d) {
+  if (!ONLINE.mealTypeTouched) ONLINE.mealType = d.mealTypeGuess;
+  $app.innerHTML = `${backBtnHTML('Back')}
+    <h1>${esc(d.name)}</h1><p class="step">${esc(d.sub)} · the photo stays linked from the source</p>
+    <img class="heroimg" src="${esc(d.img)}" alt="${esc(d.name)}">
+    <div class="card"><div class="secttl">Ingredients</div><ul class="ing">
+    ${d.ingredients.map(i => `<li>${esc(i.name)}${i.qty ? ' — ' + fmtQty(i.qty) + (i.unit ? ' ' + esc(i.unit) : '') : ''}</li>`).join('')}</ul></div>
+    ${d.steps ? `<div class="card"><div class="secttl">Steps</div><ol class="steps">${d.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>`
+      : `<div class="card"><div class="secttl">Steps</div><p class="muted">This source lists ingredients only — the steps live on its own page.</p>${d.sourceUrl ? `<a class="btn small" style="text-decoration:none" href="${esc(d.sourceUrl)}" target="_blank" rel="noopener">See steps at ${esc(d.sourceName)} ↗</a>` : ''}</div>`}
+    <div class="card"><div class="secttl">Add to my recipes as…</div>
+    ${MEAL_DEFS.map(([id, label]) => `<button class="chip ${ONLINE.mealType === id ? 'on' : ''}" data-onmeal="${id}">${label}</button>`).join('')}
+    <p class="muted">Nutrition and cost get estimated from the ingredients and labelled ${PRICEBOOK.tier}, like everywhere else in the app.</p></div>
+    <button class="btn" id="onAdd">Add to my recipes</button>`;
+  wireBack();
+  $app.querySelectorAll('[data-onmeal]').forEach(b => b.onclick = () => { ONLINE.mealType = b.dataset.onmeal; ONLINE.mealTypeTouched = true; renderOnlinePreview(d); });
+  document.getElementById('onAdd').onclick = () => { if (saveOnlineRecipe(d)) { toast('Saved — find it under Your Recipes'); goHome({ name: 'library' }); } };
+}
+/* Aisle guess for online ingredients that match nothing in the catalog. */
+function guessAisle(name) {
+  const n = ' ' + String(name).toLowerCase() + ' ';
+  if (/chicken|beef|pork|bacon|sausage|ham|turkey|lamb|steak|salmon|shrimp|prawn|fish|tuna|clam|crab|meat|mince|anchov/.test(n)) return 'meat';
+  if (/milk|cheese|butter|cream|yogurt|yoghurt|\begg/.test(n)) return 'dairy';
+  if (/bread|bun|tortilla|muffin|bagel|pita|naan|roll/.test(n)) return 'bakery';
+  if (/frozen/.test(n)) return 'frozen';
+  if (/onion|garlic|tomato|potato|carrot|celery|pepper|cucumber|lettuce|spinach|parsley|cilantro|basil|mint|dill|lemon|lime|avocado|mushroom|broccoli|zucchini|ginger|chill|chili|leek|cabbage|apple|banana|berr|strawberr|radish|herb|salad|vegetable|corn|pea\b|bean sprout/.test(n)) return 'produce';
+  return 'pantry';
+}
+const GENERIC_PACK = { meat: [1, 6.00, '1 pack (est.)'], produce: [1, 1.50, '1 ct/bunch (est.)'], dairy: [1, 2.50, '1 pack (est.)'],
+                       bakery: [1, 2.50, '1 pack (est.)'], pantry: [1, 2.50, '1 pack (est.)'], frozen: [1, 2.50, '1 bag (est.)'] };
+function catalogMatch(name) {
+  const cat = ingredientCatalog();
+  const low = String(name).toLowerCase().trim();
+  const exact = cat.find(ci => ci.n.toLowerCase() === low);
+  if (exact) return exact;
+  const words = low.split(/[^a-z]+/).filter(w => w.length > 2);
+  let best = null, bestScore = 0;
+  cat.forEach(ci => {
+    const cn = ci.n.toLowerCase();
+    let score = words.filter(w => cn.includes(w)).length + (low.includes(cn) ? 2 : 0);
+    if (score > bestScore) { bestScore = score; best = ci; }
+  });
+  return bestScore > 0 ? best : null;
+}
+/* Documented heuristic for online recipes — TheMealDB and Forkify publish no
+   nutrition and no prices. Start from a per-meal-type base, nudge by the
+   ingredient count and whether a meat/seafood is present. Every number this
+   produces renders with the app's ESTIMATE labelling. */
+function estimateNutrition(mealType, ings) {
+  const base = { breakfast: { kcal: 430, pro: 16, carbs: 48, fat: 18, cps: 1.90, time: 20 },
+                 lunch:     { kcal: 560, pro: 26, carbs: 52, fat: 24, cps: 2.70, time: 25 },
+                 dinner:    { kcal: 650, pro: 34, carbs: 58, fat: 28, cps: 3.50, time: 35 } }[mealType]
+               || { kcal: 600, pro: 28, carbs: 55, fat: 25, cps: 3.00, time: 30 };
+  const n = ings.length;
+  const meaty = ings.some(i => i.a === 'meat');
+  const proteinIng = ings.find(i => i.a === 'meat') || ings[0];
+  return { kcal: Math.max(200, Math.min(950, Math.round(base.kcal + (n - 6) * 12 + (meaty ? 40 : 0)))),
+           pro: base.pro + (meaty ? 8 : 0), carbs: base.carbs, fat: base.fat,
+           cps: +(base.cps + n * 0.12 + (meaty ? 0.80 : 0)).toFixed(2), time: base.time,
+           protein: proteinIng ? proteinIng.n.toLowerCase().split(/[^a-z]+/)[0] : 'mixed' };
+}
+function saveOnlineRecipe(d) {
+  const servings = Math.max(1, d.servings || 4);
+  const ings = d.ingredients.filter(i => i.name && i.name.trim()).map(i => {
+    const per = (i.qty && i.qty > 0 ? i.qty : 0.25) / servings;
+    const hit = catalogMatch(i.name);
+    if (hit) return Object.assign(ing(hit.n, +per.toFixed(3), i.unit || hit.u, hit.a, hit.pq, hit.pp, hit.pl), { cat: hit.cat || hit.a });
+    const aisle = guessAisle(i.name);
+    const gp = GENERIC_PACK[aisle];
+    const nm = i.name.trim().replace(/^\w/, c => c.toUpperCase());
+    return Object.assign(ing(nm, +per.toFixed(3), i.unit || 'ct', aisle, gp[0], gp[1], gp[2]), { cat: aisle });
+  });
+  if (!ings.length) { toast('No ingredients to save from that one'); return null; }
+  const est = estimateNutrition(ONLINE.mealType, ings);
+  const r = { id: 'online' + Date.now().toString(36), name: d.name, img: d.img, mealType: ONLINE.mealType,
+    time: d.time || est.time, kcal: est.kcal, pro: est.pro, carbs: est.carbs, fat: est.fat, cps: est.cps,
+    protein: est.protein, tags: [], diet: [], equip: [], ingredients: ings,
+    steps: (d.steps && d.steps.length) ? d.steps : ['Full steps are at the source — open the source link on this recipe.'],
+    est: true, sourceUrl: d.sourceUrl || '', sourceName: d.sourceName || '' };
+  S.customRecipes.push(r); save();
+  return r;
 }
 
 /* ---------- tabs + boot ---------- */
