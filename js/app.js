@@ -3,7 +3,7 @@
 'use strict';
 
 /* ---------- state ---------- */
-const APP_VERSION = 'v6';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
+const APP_VERSION = 'v7';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -48,7 +48,8 @@ function loadLibrary() {
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(arr => { LIBRARY = Array.isArray(arr) ? arr : []; libLoaded = true;
       if (view.name === 'library') render();
-      if (view.name === 'quick' && QK.searched) { quickSearch(); render(); } })
+      if (view.name === 'quick' && QK.searched) { quickSearch(); render(); }
+      if (!S.prefs && (view.name === 'start' || view.name === 'boot')) render(); })   // start-screen inspiration rail fills in
     .catch(() => { libFailed = true; if (view.name === 'library') render(); });
 }
 const allRecipes = () => RECIPES.concat(LIBRARY, S.customRecipes);
@@ -523,14 +524,46 @@ function viewGenerating(weekStartISO, offsetWeeks) {
 }
 
 /* ---------- start screen: two paths, nothing locked in ---------- */
+/* Inspiration rail for the start screen: built-ins first (local photos,
+   always available), then library recipes once the pool has loaded. */
+function startRailItems() {
+  const withImg = arr => arr.filter(r => r.img);
+  const byMeal = { dinner: [], breakfast: [], lunch: [], dessert: [], drink: [] };
+  RECIPES.forEach(r => { if (byMeal[mealOf(r)]) byMeal[mealOf(r)].push(r); });
+  return withImg(byMeal.dinner).slice(0, 10)
+    .concat(withImg(byMeal.breakfast).slice(0, 4), withImg(byMeal.lunch).slice(0, 4),
+            withImg(LIBRARY).slice(0, 14));
+}
 function viewStart() {
-  $app.innerHTML = `<div class="logo">RetroWhipp</div><h1>What's the move?</h1>
-    <p class="step">Two ways in — plan a whole week, or just hunt for a recipe. Nothing you pick here locks you into anything.</p>
-    <button class="store pathcard" id="pathPlan"><span>📅 Plan my week</span><small>the full flow — store, budget, tastes</small></button>
-    <button class="store pathcard" id="pathQuick"><span>🔍 Just find recipes</span><small>search by the ingredients you have</small></button>
-    <p class="muted">RetroWhipp ${APP_VERSION} · No account, no tracking — your data stays on this device.</p>`;
+  if (view.name === 'boot') view.name = 'start';   // so Back from a rail recipe returns here, not to Quick search
+  const rail = startRailItems();
+  $app.innerHTML = `<div class="hero">
+      <img src="img/burrito.jpg" alt="Chicken Burrito Bowls">
+      <div class="hero-shade"></div>
+      <div class="hero-txt">
+        <div class="logo">RetroWhipp</div>
+        <h1>What's cooking?</h1>
+        <p>Two ways in — plan a whole week, or just hunt for a recipe. Nothing you pick here locks you into anything.</p>
+      </div>
+    </div>
+    <button class="tile" id="pathPlan">
+      <img src="img/sheetpan.jpg" alt="">
+      <span class="tile-shade"></span>
+      <span class="tile-txt"><b>📅 Plan my week</b><small>the full flow — store, budget, tastes</small></span>
+    </button>
+    <button class="tile" id="pathQuick">
+      <img src="img/bolognese.jpg" alt="">
+      <span class="tile-shade"></span>
+      <span class="tile-txt"><b>🔍 Just find recipes</b><small>search by the ingredients you have</small></span>
+    </button>
+    <h3 class="sec">From the library — tap one to look</h3>
+    <div class="rail" id="inspRail">
+      ${rail.map(r => `<button class="railitem" data-rail="${esc(r.id)}"><img src="${esc(r.img)}" alt="${esc(r.name)}" loading="lazy"><span>${esc(r.name)}</span></button>`).join('')}
+    </div>
+    <p class="muted startfoot">RetroWhipp ${APP_VERSION} · No account, no tracking — your data stays on this device.</p>`;
   document.getElementById('pathPlan').onclick = () => { OB = null; go({ name: 'onboarding' }); };
   document.getElementById('pathQuick').onclick = () => go({ name: 'quick' });
+  $app.querySelectorAll('[data-rail]').forEach(el => el.onclick = () => go({ name: 'quickrecipe', recipeId: el.dataset.rail, servings: S.prefs ? S.prefs.people : 4 }));
 }
 
 /* ---------- quick mode: recipe ideas from ingredients, no setup ---------- */
