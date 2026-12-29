@@ -3,7 +3,7 @@
 'use strict';
 
 /* ---------- state ---------- */
-const APP_VERSION = 'v12';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
+const APP_VERSION = 'v13';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -20,7 +20,6 @@ function freshState() {
     customIngredients: [],     // user-added ingredients {id,n,q,u,a,pq,pp,pl,cat}
     customOptions: { priorities: [], equipment: [], diets: [] },   // user's own chips: priorities/equipment are names, diets are {id,name,avoids[]}
     customStores: [],          // user's own stores {id,name,mult,bulk,icon,custom} (v8)
-    edamam: { id: '', key: '', user: '' },   // your own free Edamam key (v12) — this browser only, sent only to api.edamam.com
     pantry: {},                // Costco carryover: ingredient name -> {qty, unit, value}
     insightsCfg: { window: 'month', stores: ['walmart','albertsons','wholefoods','costco','target'],
                    cards: { spend:true, trend:true, budget:true, bought:true, cooked:true, category:true, bystore:true, pantry:true },
@@ -35,7 +34,7 @@ if (!Array.isArray(S.customOptions.equipment)) S.customOptions.equipment = [];
 if (!Array.isArray(S.customOptions.diets)) S.customOptions.diets = [];
 if (!Array.isArray(S.customRecipes)) S.customRecipes = [];
 if (!Array.isArray(S.customStores)) S.customStores = [];   // your own stores (v8)
-if (!S.edamam || typeof S.edamam !== 'object') S.edamam = { id: '', key: '', user: '' };   // Edamam key (v12)
+if ('edamam' in S) { delete S.edamam; save(); }   // v13: the paid-API integration is removed — purge its key field from older saves
 CUSTOM_STORES = S.customStores;   // data.js storeById()/allStores() read through this
 if (S.prefs && !Array.isArray(S.prefs.meals)) S.prefs.meals = ['dinner'];   // meal levels (2026-12-27): old prefs planned dinner only
 S.plans.forEach(p => (p.days || []).forEach(d => { if (!d.meal) d.meal = 'dinner'; }));   // old plan entries were all dinners
@@ -672,8 +671,7 @@ function viewStart() {
 /* ---------- quick mode: recipe ideas from ingredients, no setup ---------- */
 /* Quick mode NEVER writes prefs/store/budget. It reads saved prefs only to
    offer them as optional silent filters (with a visible note + opt-out). */
-let QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false,
-           useEdamam: true, edamam: null, edamamNote: '', edamamSig: '' };
+let QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false };
 function termMatch(ingName, term) {
   const t = String(term || '').trim().toLowerCase(); if (!t) return false;
   const words = ingName.toLowerCase().split(/[^a-z]+/).map(stem);
@@ -763,14 +761,10 @@ function viewQuick() {
     <label class="flabel">Max time</label>
     <div>${[[0,'Any time'],[15,'≤ 15 min'],[30,'≤ 30 min'],[45,'≤ 45 min'],[60,'≤ 60 min']].map(([v, l]) => `<button class="chip ${QK.maxTime === v ? 'on' : ''}" data-qtime="${v}">${l}</button>`).join('')}</div>
     ${quickPrefsNoteHTML()}
-    ${edamamReady() ? `<div class="card"><p class="muted" style="margin:2px 0">🌐 Edamam live search is ${QK.useEdamam ? 'ON — one call per search, its results append below your local ones' : 'OFF'}.</p>
-    <button class="chip" id="qTogEdamam" type="button">${QK.useEdamam ? 'Turn Edamam off' : 'Also search Edamam'}</button>
-    <span class="muted">· <a href="https://www.edamam.com" target="_blank" rel="noopener">Powered by Edamam</a></span></div>` : ''}
     <button class="btn" id="qGo">Find recipes</button>
     ${!libLoaded && !libFailed ? '<p class="muted">The big library is still loading — results below start with built-ins + yours and fill in.</p>' : ''}
     ${libFailed ? '<p class="muted">The big library could not load (offline?) — searching built-ins + your recipes.</p>' : ''}
-    <div id="qResults">${quickResultsHTML(terms)}</div>
-    <div id="qEdamam">${quickEdamamHTML()}</div>`;
+    <div id="qResults">${quickResultsHTML(terms)}</div>`;
   wireBack();
   const tog = document.getElementById('qTogPrefs');
   if (tog) tog.onclick = () => { QK.usePrefs = !QK.usePrefs; if (QK.searched) quickSearch(); viewQuick(); };
@@ -785,28 +779,6 @@ function viewQuick() {
   $app.querySelectorAll('[data-qmeal]').forEach(b => b.onclick = () => { QK.text = document.getElementById('qText').value; QK.meal = b.dataset.qmeal; if (QK.searched) quickSearch(); viewQuick(); });
   $app.querySelectorAll('[data-qtime]').forEach(b => b.onclick = () => { QK.text = document.getElementById('qText').value; QK.maxTime = +b.dataset.qtime; if (QK.searched) quickSearch(); viewQuick(); });
   document.getElementById('qGo').onclick = () => { QK.text = document.getElementById('qText').value; quickSearch(); viewQuick(); window.scrollTo(0, document.body.scrollHeight); };
-  const togE = document.getElementById('qTogEdamam');
-  if (togE) togE.onclick = () => { QK.useEdamam = !QK.useEdamam; QK.edamamSig = ''; viewQuick(); };
-  wireQuickEdamam();
-  if (edamamReady() && QK.useEdamam && QK.searched && terms.length) {
-    const sig = terms.join(' ') + '|' + QK.meal;
-    if (QK.edamamSig !== sig) {
-      QK.edamamSig = sig; QK.edamam = null; QK.edamamNote = '';
-      const box = document.getElementById('qEdamam'); if (box) box.innerHTML = quickEdamamHTML();
-      const mealParam = { breakfast: 'Breakfast', lunch: 'Lunch', dinner: 'Dinner' }[QK.meal] || null;
-      edamamFetch(terms.join(' '), null, mealParam)
-        .then(rs => {
-          QK.edamam = edamamResults(rs).slice(0, 10);
-          const b2 = document.getElementById('qEdamam');
-          if (b2 && view.name === 'quick') { b2.innerHTML = quickEdamamHTML(); wireQuickEdamam(); }
-        })
-        .catch(() => {
-          QK.edamamNote = 'Edamam didn\'t answer just now (bad key, rate limit, or offline) — your local results above are complete on their own.';
-          const b2 = document.getElementById('qEdamam');
-          if (b2 && view.name === 'quick') b2.innerHTML = quickEdamamHTML();
-        });
-    }
-  }
   $app.querySelectorAll('[data-qres]').forEach(el => el.onclick = () => go({ name: 'quickrecipe', recipeId: el.dataset.qres, servings: S.prefs ? S.prefs.people : 4 }));
   $app.querySelectorAll('[data-qfav]').forEach(b => b.onclick = e => {
     e.stopPropagation(); const id = b.dataset.qfav;
@@ -822,27 +794,6 @@ function quickResultsHTML(terms) {
     ${terms.length ? `${used.length ? `<br><span style="color:var(--acc)">uses ${used.length} of your ${terms.length} ingredients</span>` : ''}${dish && dish.length ? `<br><span style="color:var(--acc)">matches ${dish.map(d => `'${esc(d.term)}'${d.name ? ' in the name' : ''}`).join(', ')}</span>` : ''}${missing.length && (used.length || (dish && dish.length)) ? `<br><span>you'd still need: ${esc(missing.slice(0, 3).join(', '))}${missing.length > 3 ? '…' : ''}</span>` : ''}` : ''}</div>
     <div class="pp"><b>${money(r.cps)}</b><span>per person</span><br><button class="chip" data-qfav="${r.id}">${S.favorites.includes(r.id) ? '♥' : '♡'}</button></div></div>`).join('');
 }
-/* Edamam live results under the local quick results. Local results render
-   instantly and never wait on this; one Edamam call per distinct search
-   (signature-guarded), failures land as a small note, never a block. */
-function quickEdamamHTML() {
-  if (!edamamReady() || !QK.searched || !QK.useEdamam) return '';
-  const head = '<h3 class="sec">🌐 Live from Edamam</h3>';
-  if (QK.edamamNote) return head + `<p class="muted">${esc(QK.edamamNote)}</p>`;
-  if (!QK.edamam) return head + '<p class="muted">Asking Edamam…</p>';
-  if (!QK.edamam.length) return head + '<p class="muted">Edamam had nothing for that — the local results above stand on their own.</p>';
-  return head + QK.edamam.map((res, i) => `<div class="meal" data-qed="${i}"><img class="thumb" src="${esc(res.img)}" alt="" loading="lazy">
-    <div><b>${esc(res.name)}</b><span>${esc(res.detail.sub)}${res.detail.time ? ' · ' + res.detail.time + ' min' : ''}${res.detail.nutrition ? ' · ' + res.detail.nutrition.kcal + ' kcal (real nutrition)' : ''}</span>
-    <br><span style="color:var(--acc)">live result — tap to view &amp; save</span></div>
-    <div class="pp"><span class="tag green">Edamam</span></div></div>`).join('')
-    + '<p class="muted"><a href="https://www.edamam.com" target="_blank" rel="noopener">Powered by Edamam</a></p>';
-}
-function wireQuickEdamam() {
-  $app.querySelectorAll('[data-qed]').forEach(el => el.onclick = () => {
-    ONLINE.results = QK.edamam; ONLINE.searched = true; ONLINE.detail = null; ONLINE.previewKey = '';
-    go({ name: 'onlinepreview', ix: +el.dataset.qed });
-  });
-}
 function viewQuickRecipe() {
   const r = recipeById(view.recipeId);
   if (!r) { toast('That recipe could not be found'); goBack(); return; }
@@ -855,7 +806,7 @@ function viewQuickRecipe() {
     <button class="chip" id="qrMinus">−</button> <button class="chip" id="qrPlus">+</button></p>
     <img class="heroimg" src="${esc(r.img)}" alt="${esc(r.name)}">
     <div class="kv"><div><b>${r.kcal}</b><span>kcal</span></div><div><b>${r.pro}g</b><span>protein</span></div><div><b>${r.carbs}g</b><span>carbs</span></div><div><b>${r.fat}g</b><span>fat</span></div><div><b>${money(r.cps)}</b><span>per person</span></div></div>
-    ${r.est ? `<p class="muted">${r.lib ? 'Library recipe' : 'Online recipe'} — ${r.nutReal ? `nutrition is real source data (Edamam); cost estimated from its ingredients` : `nutrition &amp; cost estimated from its ingredients`} (${PRICEBOOK.tier}).${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : ''}</p>` : ''}
+    ${r.est ? `<p class="muted">${r.lib ? 'Library recipe' : 'Online recipe'} — ${r.nutReal ? `nutrition is real source data; cost estimated from its ingredients` : `nutrition &amp; cost estimated from its ingredients`} (${PRICEBOOK.tier}).${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : ''}</p>` : ''}
     <div class="card"><div class="secttl">Ingredients — what you need</div><ul class="ing">
     ${r.ingredients.map(i => `<li>${esc(i.n)} — ${fmtQty(i.q * servings)} ${esc(i.u)} <span class="muted">(${esc(priceFor(i, storeId).packLabel)}, ${money(priceFor(i, storeId).packPrice)} · ${PRICEBOOK.tier})</span></li>`).join('')}</ul>
     <p class="muted">Pack prices shown at ${storeById(storeId).name}${S.prefs ? '' : ' (the default — set your store in setup to change it)'} · ${PRICEBOOK.source}, ${PRICEBOOK.date}.</p></div>
@@ -1014,7 +965,7 @@ function viewSetup() {
       S.favorites.length + ' favorite(s) \u00b7 ' + S.customRecipes.length + ' of your recipes \u00b7 ' +
       S.customIngredients.length + ' of your ingredients \u00b7 ' +
       (S.customOptions.priorities.length + S.customOptions.equipment.length + S.customOptions.diets.length) +
-      ' of your own priorities/kitchen items/diets \u00b7 ' + S.customStores.length + ' of your stores \u00b7 pantry stock \u00b7 your insights settings \u00b7 your Edamam key (if saved).' +
+      ' of your own priorities/kitchen items/diets \u00b7 ' + S.customStores.length + ' of your stores \u00b7 pantry stock \u00b7 your insights settings.' +
       '<br><br>Your Insights totals go back to $0 \u2014 they are built from your plans, and your plans are deleted.<br><br>There is no undo.';
     document.getElementById('resetModal').style.display = 'flex';
   };
@@ -1025,8 +976,7 @@ function viewSetup() {
        that way), then start from a literally fresh state and persist it. */
     Object.keys(localStorage).filter(k => k.indexOf('retrowhipp') === 0).forEach(k => localStorage.removeItem(k));
     S = freshState(); OB = null; stashPrefs = null; SU = null; AS = null;
-    QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false,
-           useEdamam: true, edamam: null, edamamNote: '', edamamSig: '' };
+    QK = { text: '', ings: [], meal: 'any', maxTime: 0, usePrefs: true, results: null, total: 0, searched: false };
     histStack = [];
     save(); toast('App data reset \u2014 everything is at zero'); goHome({ name: 'start' });
   };
@@ -1144,7 +1094,7 @@ function viewRecipe() {
     <button class="chip" id="srvMinus">−</button> <button class="chip" id="srvPlus">+</button></p>
     <img class="heroimg" src="${esc(r.img)}" alt="${esc(r.name)}">
     <div class="kv"><div><b>${r.kcal}</b><span>kcal</span></div><div><b>${r.pro}g</b><span>protein</span></div><div><b>${r.carbs}g</b><span>carbs</span></div><div><b>${r.fat}g</b><span>fat</span></div><div><b>${money(r.cps)}</b><span>per person</span></div></div>
-    ${r.est ? `<p class="muted">${r.lib ? 'Library recipe' : 'Online recipe'} — ${r.nutReal ? `nutrition is real source data (Edamam); cost estimated from its ingredients` : `nutrition &amp; cost estimated from its ingredients`} (${PRICEBOOK.tier}).${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : (r.sourceName ? ` Source: ${esc(r.sourceName)}.` : '')}</p>` : ''}
+    ${r.est ? `<p class="muted">${r.lib ? 'Library recipe' : 'Online recipe'} — ${r.nutReal ? `nutrition is real source data; cost estimated from its ingredients` : `nutrition &amp; cost estimated from its ingredients`} (${PRICEBOOK.tier}).${r.sourceUrl ? ` Source: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener">${esc(r.sourceName || 'original recipe')} ↗</a>` : (r.sourceName ? ` Source: ${esc(r.sourceName)}.` : '')}</p>` : ''}
     <div class="card"><div class="secttl">Ingredients — what you need</div><ul class="ing">
     ${r.ingredients.map(i => `<li>${esc(i.n)} — ${fmtQty(i.q * day.servings)} ${esc(i.u)} <span class="muted">(${esc(priceFor(i, plan.store).packLabel)}, ${money(priceFor(i, plan.store).packPrice)} · ${PRICEBOOK.tier})</span></li>`).join('')}</ul>
     <p class="muted">Prices: ${PRICEBOOK.source}, ${PRICEBOOK.date} — ${PRICEBOOK.tier}. Pack price = the pack you actually buy.</p></div>
@@ -1331,7 +1281,6 @@ function viewLibrary() {
   const favs = S.favorites.map(recipeById).filter(Boolean);
   $app.innerHTML = `${backBtnHTML('Back')}<div class="logo">RetroWhipp</div><h1>Library</h1>
     ${poolCountsHTML()}
-    ${edamamCardHTML()}
     <h3 class="sec">♥ Favorites</h3>
     ${favs.length ? favs.map(r => `<div class="meal" data-fav="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}"><div><b>${esc(r.name)}</b><span>${r.time} min · ${r.kcal} kcal · ${mealLabel(mealOf(r))}</span></div><div class="pp"><b>${money(r.cps)}</b><span>per person</span></div></div>`).join('') : '<div class="empty">No favorites yet — tap ♡ on any recipe.</div>'}
     <h3 class="sec">📅 Past weeks</h3>
@@ -1351,7 +1300,6 @@ function viewLibrary() {
     <button class="btn" id="toAddIng">Add an ingredient</button>
     <button class="btn ghost" id="toSetup2">⚙ My setup — store, budget, tastes (reset lives there)</button>`;
   wireBack();
-  wireEdamamCard();
   $app.querySelectorAll('[data-fav]').forEach(el => el.onclick = () => {
     const plan = currentPlan(); if (!plan) { toast('Plan a week first, then slot favorites in'); return; }
     go({ name: 'favpick', recipeId: el.dataset.fav });
@@ -1613,106 +1561,6 @@ async function searchForkify(q) {
   return ((j.data && j.data.recipes) || []).map(r => ({ src: 'forkify', id: r.id, name: r.title,
     img: String(r.image_url || '').replace(/^http:\/\//, 'https://'), sub: r.publisher || '', raw: r }));
 }
-/* ---------- Edamam (optional, your own free key) ---------- */
-/* Recipe Search API v2. Credentials live ONLY in this browser's state and
-   are sent ONLY to api.edamam.com — never logged, never sent anywhere else.
-   Request shape verified against Edamam's v2 documentation 2026-12-29:
-   GET https://api.edamam.com/api/recipes/v2?type=public&q=..&app_id=..&
-   app_key=.. with field= selectors, plus an Edamam-Account-User header
-   carrying a stable per-install user id (v2 rejects requests without it).
-   Edamam is a LIVE search source — nothing is harvested into the pool;
-   the planner never calls it (free tier is ~10 calls/min). Nutrition in
-   Edamam results is REAL source data; Edamam has no prices, so cost per
-   serving still comes from the ESTIMATE heuristic when a recipe is saved. */
-const EDAMAM_FIELDS = ['uri','label','image','source','url','yield','totalTime','calories','totalNutrients','ingredients','ingredientLines','mealType','dishType','dietLabels','healthLabels'];
-const edamamReady = () => !!(S.edamam && S.edamam.id && S.edamam.key);
-function edamamUser() {
-  if (!S.edamam.user) { S.edamam.user = 'retrowhipp-' + Math.random().toString(36).slice(2, 10); save(); }
-  return S.edamam.user;
-}
-async function edamamFetch(q, creds, mealType) {
-  const c = creds || S.edamam;
-  const p = new URLSearchParams({ type: 'public', q: q, app_id: c.id, app_key: c.key });
-  EDAMAM_FIELDS.forEach(f => p.append('field', f));
-  if (mealType) p.append('mealType', mealType);
-  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000);
-  try {
-    const r = await fetch('https://api.edamam.com/api/recipes/v2?' + p.toString(),
-      { headers: { 'Edamam-Account-User': edamamUser() }, signal: ctl.signal });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json();
-    return (j.hits || []).map(h => h.recipe).filter(Boolean);
-  } finally { clearTimeout(t); }
-}
-function edamamResults(rs) {
-  return rs.map(r => { const d = edamamDetail(r); return { src: 'edamam', id: (r.uri || r.url || r.label), name: d.name, img: d.img, sub: d.sub, detail: d }; });
-}
-async function searchEdamam(q) { return edamamResults(await edamamFetch(q)); }
-function edamamMealGuess(r) {
-  const mt = (r.mealType || []).join(' ').toLowerCase();
-  const dt = (r.dishType || []).join(' ').toLowerCase();
-  if (/drink|cocktail|beverage/.test(dt)) return 'drink';
-  if (/dessert/.test(dt)) return 'dessert';
-  if (mt.includes('breakfast')) return 'breakfast';
-  if (mt.includes('lunch')) return 'lunch';
-  if (mt.includes('snack') || mt.includes('teatime')) return guessMealType(r.label, '');
-  return 'dinner';
-}
-function edamamDetail(r) {
-  const servings = Math.max(1, Math.round(r.yield || 4));
-  const nut = r.totalNutrients || {};
-  const per = k => (nut[k] && typeof nut[k].quantity === 'number') ? Math.round(nut[k].quantity / servings) : null;
-  const kcal = r.calories ? Math.round(r.calories / servings) : null;
-  const nutrition = (kcal || per('PROCNT')) ? { kcal: kcal || 0, pro: per('PROCNT') || 0, carbs: per('CHOCDF') || 0, fat: per('FAT') || 0 } : null;
-  return { key: 'edamam:' + (r.uri || r.url || r.label), name: r.label, img: r.image || '',
-    sub: 'Edamam · ' + (r.source || ''), servings: servings,
-    time: r.totalTime ? Math.round(r.totalTime) : null,
-    ingredients: (r.ingredients || []).map(i => ({ qty: (typeof i.quantity === 'number' && i.quantity > 0) ? i.quantity : null,
-      unit: (i.measure && i.measure !== '<unit>') ? i.measure : '', name: i.food || '', line: i.text || '' })).filter(i => i.name),
-    lines: (r.ingredientLines && r.ingredientLines.length) ? r.ingredientLines : null,
-    steps: null, sourceUrl: r.url || '', sourceName: r.source || 'Edamam',
-    mealTypeGuess: edamamMealGuess(r), nutrition: nutrition };
-}
-function edamamCardHTML() {
-  const has = edamamReady();
-  return `<h3 class="sec">🌐 Edamam — free, optional</h3>
-  <div class="card">
-  <p class="muted" style="margin-top:0">Search <b>2.3M+ recipes live</b> (Edamam's own count) with <b>real nutrition</b> — from Browse online, or appended under your "Just find recipes" results. Edamam is a live search, not part of the planner pool above; save a result and it joins your recipes like any other.</p>
-  <p class="muted">It needs a free Edamam key: <b>developer.edamam.com</b> → sign up → Recipe Search API → create an application → copy its <b>Application ID</b> and <b>Application Key</b> here. Your key is stored only in this browser and sent only to api.edamam.com. The app works 100% without it.</p>
-  ${has ? `<p>✓ Key saved — app id ending <b>…${esc(String(S.edamam.id).slice(-4))}</b></p>
-  <button class="chip" id="edTest" type="button">Test my key</button> <button class="chip" id="edRemove" type="button">Remove key</button>`
-  : `<label class="flabel">Application ID</label><input type="text" id="edId" placeholder="e.g. a1b2c3d4" autocomplete="off">
-     <label class="flabel">Application Key</label><input type="password" id="edKey" placeholder="your app key" autocomplete="off">
-     <div style="margin-top:8px"><button class="chip" id="edSave" type="button">Save key</button> <button class="chip" id="edTest" type="button">Test my key</button></div>`}
-  <p class="muted" id="edMsg"></p>
-  <p class="muted"><a href="https://www.edamam.com" target="_blank" rel="noopener">Powered by Edamam</a></p></div>`;
-}
-function wireEdamamCard() {
-  const saveBtn = document.getElementById('edSave');
-  if (saveBtn) saveBtn.onclick = () => {
-    const id = document.getElementById('edId').value.trim(), key = document.getElementById('edKey').value.trim();
-    const msg = document.getElementById('edMsg');
-    if (!id || !key) { msg.textContent = 'Paste both the Application ID and the Application Key.'; return; }
-    S.edamam = { id: id, key: key, user: S.edamam.user || '' }; save();
-    toast('Edamam key saved — this browser only'); viewLibrary();
-  };
-  const test = document.getElementById('edTest');
-  if (test) test.onclick = async () => {
-    const msg = document.getElementById('edMsg');
-    const idEl = document.getElementById('edId'), keyEl = document.getElementById('edKey');
-    const creds = edamamReady() ? null : { id: idEl ? idEl.value.trim() : '', key: keyEl ? keyEl.value.trim() : '' };
-    if (creds && (!creds.id || !creds.key)) { msg.textContent = 'Paste both fields first, then test.'; return; }
-    msg.textContent = 'Testing — asking Edamam for "chicken"…';
-    try {
-      const rs = await edamamFetch('chicken', creds);
-      msg.textContent = '✓ Your key works — Edamam answered with ' + rs.length + ' recipes.' + (creds ? ' Hit "Save key" to keep it.' : '');
-    } catch (e) {
-      msg.textContent = '✗ Edamam didn\'t accept that (' + e.message + '). Check the ID/key pair — both must come from the same Recipe Search API application.';
-    }
-  };
-  const rem = document.getElementById('edRemove');
-  if (rem) rem.onclick = () => { S.edamam = { id: '', key: '', user: S.edamam.user || '' }; save(); toast('Edamam key removed'); viewLibrary(); };
-}
 function guessMealType(name, category) {
   if (category === 'Breakfast') return 'breakfast';
   if (category === 'Dessert') return 'dessert';
@@ -1761,34 +1609,28 @@ function onlineResultsHTML() {
   if (ONLINE.status) return `<div class="empty">${esc(ONLINE.status)}</div>`;
   if (!ONLINE.searched) return '<div class="empty">Type what you are hungry for and hit Search.</div>';
   if (!ONLINE.results.length) return '<div class="empty">No matches from the online libraries. Try a shorter word — "chicken", "pasta", "soup".</div>';
-  const srcName = s => s === 'mealdb' ? 'TheMealDB' : s === 'edamam' ? 'Edamam' : 'Forkify';
+  const srcName = s => s === 'mealdb' ? 'TheMealDB' : 'Forkify';
   return ONLINE.results.map((r, i) => `<div class="meal" data-on="${i}"><img class="thumb" src="${esc(r.img)}" alt="" loading="lazy">
     <div><b>${esc(r.name)}</b><span>${esc(r.sub)}</span></div>
-    <div class="pp"><span class="tag ${r.src === 'forkify' ? '' : 'green'}">${srcName(r.src)}</span></div></div>`).join('')
-    + (ONLINE.results.some(r => r.src === 'edamam') ? '<p class="muted" style="margin-top:8px"><a href="https://www.edamam.com" target="_blank" rel="noopener">Powered by Edamam</a></p>' : '');
+    <div class="pp"><span class="tag ${r.src === 'forkify' ? '' : 'green'}">${srcName(r.src)}</span></div></div>`).join('');
 }
 function viewOnline() {
   $app.innerHTML = `${backBtnHTML('Back')}
     <h1>Browse online recipes</h1>
-    <p class="step">Free libraries: TheMealDB and Forkify need nothing. Edamam (2.3M+ recipes, real nutrition) joins in when you've added your free key in the Library tab. Save one and it joins your recipes — planner, favorites, grocery list and all.</p>
+    <p class="step">Free libraries: TheMealDB and Forkify — both free, no accounts, no keys. Save one and it joins your recipes — planner, favorites, grocery list and all.</p>
     <div class="minirow"><input type="text" id="onQ" placeholder="Search — chicken, pancakes, soup…" value="${esc(ONLINE.q)}"><button class="chip" id="onGo" type="button">Search</button></div>
-    <div>${[['both','All sources'],['mealdb','TheMealDB'],['forkify','Forkify'],['edamam','Edamam']].map(([v, l]) => `<button class="chip ${ONLINE.source === v ? 'on' : ''}" data-onsrc="${v}">${l}</button>`).join('')}</div>
+    <div>${[['both','All sources'],['mealdb','TheMealDB'],['forkify','Forkify']].map(([v, l]) => `<button class="chip ${ONLINE.source === v ? 'on' : ''}" data-onsrc="${v}">${l}</button>`).join('')}</div>
     <div id="onResults">${onlineResultsHTML()}</div>`;
   wireBack();
   const run = async () => {
     const q = document.getElementById('onQ').value.trim(); ONLINE.q = q;
     if (!q) { ONLINE.status = 'Type something to search for first.'; ONLINE.searched = false; viewOnline(); return; }
-    if (ONLINE.source === 'edamam' && !edamamReady()) {
-      ONLINE.status = 'Edamam needs your free key first — add it in the Library tab (the Edamam card). TheMealDB and Forkify work without one.';
-      ONLINE.searched = false; viewOnline(); return;
-    }
     ONLINE.status = 'Searching the free libraries…'; ONLINE.searched = true; ONLINE.results = [];
     const box = document.getElementById('onResults'); if (box) box.innerHTML = onlineResultsHTML();
     const want = s => ONLINE.source === 'both' || ONLINE.source === s;
     const jobs = [];
     if (want('mealdb')) jobs.push(searchMealDB(q).then(rs => ({ ok: true, rs })).catch(() => ({ ok: false, rs: [] })));
     if (want('forkify')) jobs.push(searchForkify(q).then(rs => ({ ok: true, rs })).catch(() => ({ ok: false, rs: [] })));
-    if (want('edamam') && edamamReady()) jobs.push(searchEdamam(q).then(rs => ({ ok: true, rs })).catch(() => ({ ok: false, rs: [] })));
     const settled = await Promise.all(jobs);
     if (view.name !== 'online') return;
     ONLINE.results = settled.reduce((t, x) => t.concat(x.rs), []).slice(0, 40);
@@ -1806,7 +1648,6 @@ function viewOnlinePreview() {
   const key = res.src + ':' + res.id;
   if (ONLINE.previewKey !== key) { ONLINE.previewKey = key; ONLINE.detail = null; ONLINE.mealTypeTouched = false; }
   if (res.src === 'mealdb') return renderOnlinePreview(mealdbDetail(res));
-  if (res.src === 'edamam') return renderOnlinePreview(res.detail);   // search already returned the full recipe — no second call
   if (ONLINE.detail && ONLINE.detail.key === key) return renderOnlinePreview(ONLINE.detail.d);
   $app.innerHTML = `${backBtnHTML('Back')}<h1>${esc(res.name)}</h1><div class="spin"></div><p style="text-align:center" class="muted">Fetching the recipe from Forkify…</p>`;
   wireBack();
@@ -1819,8 +1660,6 @@ function renderOnlinePreview(d) {
   $app.innerHTML = `${backBtnHTML('Back')}
     <h1>${esc(d.name)}</h1><p class="step">${esc(d.sub)} · the photo stays linked from the source</p>
     <img class="heroimg" src="${esc(d.img)}" alt="${esc(d.name)}">
-    ${d.nutrition ? `<div class="kv"><div><b>${d.nutrition.kcal}</b><span>kcal</span></div><div><b>${d.nutrition.pro}g</b><span>protein</span></div><div><b>${d.nutrition.carbs}g</b><span>carbs</span></div><div><b>${d.nutrition.fat}g</b><span>fat</span></div></div>
-    <p class="muted">Nutrition per serving — <b>real data from Edamam</b>, not an estimate. Cost is still estimated when you save it (Edamam has no prices). <a href="https://www.edamam.com" target="_blank" rel="noopener">Powered by Edamam</a></p>` : ''}
     <div class="card"><div class="secttl">Ingredients</div><ul class="ing">
     ${d.lines ? d.lines.map(l => `<li>${esc(l)}</li>`).join('') : d.ingredients.map(i => `<li>${esc(i.name)}${i.qty ? ' — ' + fmtQty(i.qty) + (i.unit ? ' ' + esc(i.unit) : '') : ''}</li>`).join('')}</ul></div>
     ${d.steps ? `<div class="card"><div class="secttl">Steps</div><ol class="steps">${d.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>`
@@ -1891,13 +1730,12 @@ function saveOnlineRecipe(d) {
   });
   if (!ings.length) { toast('No ingredients to save from that one'); return null; }
   const est = estimateNutrition(ONLINE.mealType, ings);
-  const nut = d.nutrition || null;   // Edamam saves carry REAL nutrition; only the cost stays estimated
   const r = { id: 'online' + Date.now().toString(36), name: d.name, img: d.img, mealType: ONLINE.mealType,
-    time: d.time || est.time, kcal: nut ? nut.kcal : est.kcal, pro: nut ? nut.pro : est.pro,
-    carbs: nut ? nut.carbs : est.carbs, fat: nut ? nut.fat : est.fat, cps: est.cps,
+    time: d.time || est.time, kcal: est.kcal, pro: est.pro,
+    carbs: est.carbs, fat: est.fat, cps: est.cps,
     protein: est.protein, tags: [], diet: [], equip: [], ingredients: ings,
     steps: (d.steps && d.steps.length) ? d.steps : ['Full steps are at the source — open the source link on this recipe.'],
-    est: true, nutReal: !!nut, sourceUrl: d.sourceUrl || '', sourceName: d.sourceName || '' };
+    est: true, nutReal: false, sourceUrl: d.sourceUrl || '', sourceName: d.sourceName || '' };
   S.customRecipes.push(r); save();
   return r;
 }
