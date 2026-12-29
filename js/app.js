@@ -3,7 +3,7 @@
 'use strict';
 
 /* ---------- state ---------- */
-const APP_VERSION = 'v10';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
+const APP_VERSION = 'v11';   // visible marker (start screen + My setup) — bump with asset ?v= stamps in index.html
 const LS_KEY = 'retrowhipp.v1';
 let S = load();
 function load() {
@@ -40,14 +40,14 @@ S.plans.forEach(p => (p.days || []).forEach(d => { if (!d.meal) d.meal = 'dinner
 function save() { CUSTOM_STORES = (S && S.customStores) || []; try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
 
 /* The harvested library (data/library.json — TheMealDB + TheCocktailDB +
-   Forkify, converted at build time) loads async from the app's own origin
-   and merges into the pool. Built-ins are always available; if the library
-   fetch fails the app still works on built-ins + yours. */
+   Forkify + DummyJSON, converted at build time) loads async from the app's
+   own origin and merges into the pool. Built-ins are always available; if
+   the library fetch fails the app still works on built-ins + yours. */
 let LIBRARY = [];
 let libLoaded = false;
 let libFailed = false;
 function loadLibrary() {
-  fetch('data/library.json?v=1')
+  fetch('data/library.json?v=2')
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(arr => { LIBRARY = Array.isArray(arr) ? arr : []; libLoaded = true;
       if (view.name === 'library') render();
@@ -682,6 +682,24 @@ function quickTerms() {
   const fromText = QK.text.split(',').map(s => s.trim()).filter(Boolean);
   return Array.from(new Set(QK.ings.concat(fromText).map(s => s.toLowerCase())));
 }
+/* Dish match: a term can be a DISH word ("soup", "pasta", "cake", "tacos") —
+   those live in the recipe's name / tags / cuisine / meal type, not in its
+   ingredient list (the v10 search matched ingredients only, so "soup"
+   returned the ONE recipe that lists soup as an ingredient). Level 2 = the
+   term is in the recipe NAME (counts as strongly as an ingredient hit);
+   level 1 = tags / protein / source-cuisine / meal type. */
+function dishMatchLevel(r, term) {
+  const t = String(term || '').trim().toLowerCase(); if (!t) return 0;
+  const st = stem(t);
+  const inText = txt => {
+    const s = String(txt || '').toLowerCase();
+    return s.split(/[^a-z]+/).map(stem).includes(st) || (t.includes(' ') && s.includes(t));
+  };
+  if (inText(r.name)) return 2;
+  const label = (MEAL_DEFS.find(([id]) => id === mealOf(r)) || [])[1] || '';
+  const fields = [(r.tags || []).join(' '), r.protein || '', r.sourceName || '', mealOf(r), label].join(' ');
+  return inText(fields) ? 1 : 0;
+}
 function quickSearch() {
   const terms = quickTerms();
   let pool = allRecipes();
@@ -696,11 +714,22 @@ function quickSearch() {
   if (QK.maxTime) pool = pool.filter(r => r.time <= QK.maxTime);
   const scored = [];
   pool.forEach(r => {
-    const used = terms.filter(t => r.ingredients.some(i => termMatch(i.n, t)));
-    if (terms.length && !used.length) return;
-    scored.push({ r, used, missing: terms.filter(t => !used.includes(t)) });
+    const used = [], dish = [], missing = [];
+    let score = 0;
+    terms.forEach(t => {
+      const ingHit = r.ingredients.some(i => termMatch(i.n, t));
+      const lvl = dishMatchLevel(r, t);
+      if (ingHit || lvl === 2) score += 1;        // ingredient or name hit: full term
+      else if (lvl === 1) score += 0.6;           // tag/category hit: partial term
+      if (ingHit) used.push(t);
+      if (lvl) dish.push({ term: t, name: lvl === 2 });
+      if (!ingHit && !lvl) missing.push(t);
+    });
+    if (terms.length && score <= 0) return;
+    scored.push({ r, used, dish, missing, score });
   });
-  scored.sort((a, b) => b.used.length - a.used.length
+  scored.sort((a, b) => b.score - a.score
+    || b.used.length - a.used.length
     || (S.prefs ? staticScore(b.r, S.prefs) - staticScore(a.r, S.prefs) : 0)
     || a.r.time - b.r.time || a.r.name.localeCompare(b.r.name));
   QK.total = scored.length;
@@ -723,8 +752,8 @@ function viewQuick() {
   const terms = quickTerms();
   $app.innerHTML = `${backBtnHTML('Back')}
     <div class="logo">RetroWhipp</div><h1>Just find recipes</h1>
-    <p class="step">What's in the fridge? No store, no budget, no plan — just ideas.</p>
-    <div class="minirow"><input type="text" id="qText" placeholder="e.g. chicken, spinach, rice" value="${esc(QK.text)}"><button class="chip" id="qAdd" type="button">+ Add</button></div>
+    <p class="step">What's in the fridge — or what are you hungry for? Dish words work too ("soup", "pasta"). No store, no budget, no plan — just ideas.</p>
+    <div class="minirow"><input type="text" id="qText" placeholder="e.g. soup, chicken, spinach, rice" value="${esc(QK.text)}"><button class="chip" id="qAdd" type="button">+ Add</button></div>
     ${QK.ings.length ? `<div>${QK.ings.map((t, i) => `<button class="chip on" data-qing="${i}">✕ ${esc(t)}</button>`).join('')}</div>` : ''}
     <label class="flabel">Meal</label>
     <div><button class="chip ${QK.meal === 'any' ? 'on' : ''}" data-qmeal="any">Any</button>${MEAL_DEFS.map(([id, label]) => `<button class="chip ${QK.meal === id ? 'on' : ''}" data-qmeal="${id}">${label}</button>`).join('')}</div>
@@ -757,11 +786,11 @@ function viewQuick() {
 }
 function quickResultsHTML(terms) {
   if (!QK.searched) return '<div class="empty">Type the ingredients you have, then hit Find recipes.<br>Leave it blank and you just get the pool, fastest first.</div>';
-  if (!QK.results.length) return '<div class="empty">Nothing in the pool uses those ingredients with these settings. Remove an ingredient, widen the meal or time, or ignore your usual filters.</div>';
-  const head = `<p class="muted">Showing ${QK.results.length} of ${QK.total} matches${terms.length ? ' — ranked by how many of your ingredients each recipe uses' : ''}.</p>`;
-  return head + QK.results.map(({ r, used, missing }) => `<div class="meal" data-qres="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}" loading="lazy">
+  if (!QK.results.length) return '<div class="empty">Nothing in the pool matches those words with these settings. Remove a word, widen the meal or time, or ignore your usual filters.</div>';
+  const head = `<p class="muted">Showing ${QK.results.length} of ${QK.total} matches${terms.length ? ' — ranked by ingredient use and dish matches' : ''}.</p>`;
+  return head + QK.results.map(({ r, used, dish, missing }) => `<div class="meal" data-qres="${r.id}"><img class="thumb" src="${esc(r.img)}" alt="${esc(r.name)}" loading="lazy">
     <div><b>${esc(r.name)}</b><span>${mealLabel(mealOf(r))} · ${r.time} min · ${r.kcal} kcal</span>
-    ${terms.length ? `<br><span style="color:var(--acc)">uses ${used.length} of your ${terms.length} ingredients</span>${missing.length ? `<br><span>you'd still need: ${esc(missing.slice(0, 3).join(', '))}${missing.length > 3 ? '…' : ''}</span>` : ''}` : ''}</div>
+    ${terms.length ? `${used.length ? `<br><span style="color:var(--acc)">uses ${used.length} of your ${terms.length} ingredients</span>` : ''}${dish && dish.length ? `<br><span style="color:var(--acc)">matches ${dish.map(d => `'${esc(d.term)}'${d.name ? ' in the name' : ''}`).join(', ')}</span>` : ''}${missing.length && (used.length || (dish && dish.length)) ? `<br><span>you'd still need: ${esc(missing.slice(0, 3).join(', '))}${missing.length > 3 ? '…' : ''}</span>` : ''}` : ''}</div>
     <div class="pp"><b>${money(r.cps)}</b><span>per person</span><br><button class="chip" data-qfav="${r.id}">${S.favorites.includes(r.id) ? '♥' : '♡'}</button></div></div>`).join('');
 }
 function viewQuickRecipe() {
@@ -1245,7 +1274,7 @@ function poolCountsHTML() {
     <div class="check"><span>Library — free sources, nutrition &amp; cost estimated</span><b>${libLoaded ? LIBRARY.length : '…'}</b></div>
     ${MEAL_ORDER.map(m => `<div class="check"><span style="padding-left:14px">· library ${mealLabel(m).toLowerCase()}</span><b>${libLoaded ? (byType[m] || 0) : '…'}</b></div>`).join('')}
     <div class="check"><span>Yours — created + saved online</span><b>${S.customRecipes.length}</b></div>
-    <p class="muted">${total} recipes = ${RECIPES.length} built-in fully priced · ${libLine} · ${S.customRecipes.length} yours. Library recipes come from TheMealDB, TheCocktailDB and Forkify (all free); their photos load from the source sites.</p></div>`;
+    <p class="muted">${total} recipes = ${RECIPES.length} built-in fully priced · ${libLine} · ${S.customRecipes.length} yours. Library recipes come from TheMealDB, TheCocktailDB, Forkify and DummyJSON (all free); their photos load from the source sites.</p></div>`;
 }
 function viewLibrary() {
   const favs = S.favorites.map(recipeById).filter(Boolean);
